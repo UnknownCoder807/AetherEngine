@@ -160,6 +160,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// The origin answered a growing file without the marker: it has finished, so the next
     /// read at `fileSize` is the real end.
     private var growingFinished = false
+    /// Snappier: the host declared this file growing until this time
+    /// (`SourceOpenPolicy.growingUntil`, catch-up of a programme still on air). The origin
+    /// carries no marker, so its answers never say "finished": the file ends when it stops
+    /// growing past this time, or stands still for `growingStallSeconds`. Set once at init.
+    private let declaredGrowingUntil: Date?
 
     /// Typed source-fetch network phase, pushed on every stall/reconnect/recovery transition (#85).
     /// Mirrors `HLSVideoEngine.onSeekStateChanged`. `@Sendable`: invoked from the demux thread, the
@@ -1451,6 +1456,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         self.diagnosticContext = diagnosticContext
         self.routesDiscMediaType = routesDiscMediaType
         self.sourceOpenPolicy = sourceOpenPolicy
+        // Snappier: a file the host declared growing starts out as one; the origin never says so.
+        if !isLive, let until = sourceOpenPolicy.growingUntil, until > Date() {
+            declaredGrowingUntil = until
+            growingSource = true
+        } else {
+            declaredGrowingUntil = nil
+        }
         self.persistentRequestSession = persistentRequestSession
         self.probeControl = probeControl
         self.probeRequestSession = probeControl == nil ? nil : probeRequestSession
@@ -2457,7 +2469,29 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     fetchSize = rangeSize
                 }
 
-                if fetchSize <= 0 { break }
+                if fetchSize <= 0 {
+                    // Snappier: a file still being written (a recording in progress, or a catch-up
+                    // archive the host declared growing). Hand back what this read has first; the
+                    // next read at the end waits for the file to grow, as the persistent path does.
+                    winCond.lock()
+                    let waitsForGrowth = !isLive && growingSource && !growingFinished && fileSize > 0
+                    let knownSize = fileSize
+                    winCond.unlock()
+                    if waitsForGrowth, totalRead == 0 {
+                        let growth = awaitGrowingSource(beyond: knownSize)
+                        winCond.lock()
+                        switch growth {
+                        case .grew(let size, let finished):
+                            if size > fileSize { fileSize = size }
+                            if finished { growingFinished = true }
+                        case .ended:
+                            growingFinished = true
+                        }
+                        winCond.unlock()
+                        continue
+                    }
+                    break
+                }
 
                 let fetched = fetchChunk(from: position, size: fetchSize)
                 probeRangeGrowth?.record(offset: position, requested: fetchSize, received: fetched?.count ?? 0)
@@ -4848,9 +4882,10 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         }
         // Snappier: a recording in progress says so on every answer, and its Content-Range
         // total is the size written so far. Learn growth from every answer, and the finish
-        // from the first answer without the marker.
+        // from the first answer without the marker. A file the host declared growing has no
+        // marker to lose: it learns growth from every answer and never finishes here.
         if generation == connGeneration, !isLive, isOK {
-            if Self.isGrowingAnswer(http) {
+            if Self.isGrowingAnswer(http) || declaredGrowingUntil != nil {
                 growingSource = true
                 if fileSize > 0, !rangeIgnoredAtOpen,
                    let total = Self.sizeFromResponse(http, requestedOffset: requestedOffset), total > fileSize {
@@ -5442,11 +5477,13 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 return .ended
             }
             if let response = probe.response {
-                let finished = !Self.isGrowingAnswer(response)
+                // A declared file finishes only by standing still: after its end time, at once.
+                let pastDeclaredEnd = declaredGrowingUntil.map { Date() >= $0 } ?? false
+                let finished = declaredGrowingUntil == nil ? !Self.isGrowingAnswer(response) : false
                 if let size = probe.size, size > knownSize {
                     return .grew(size: size, finished: finished)
                 }
-                if finished {
+                if finished || pastDeclaredEnd {
                     EngineLog.emit("[AVIOReader] \(label) growing source finished at \(knownSize) bytes", category: .demux)
                     return .ended
                 }
