@@ -2538,6 +2538,31 @@ public final class Demuxer: @unchecked Sendable {
         return nil
     }
 
+    /// AE#1127: the track list is rebuilt on many reads and the extradata never changes under a
+    /// stream, so each header is split once.
+    private let assHeaderSplitLock = NSLock()
+    private var assHeaderSplits: [Int: (extradata: Data, header: String?, events: [ASSHeaderEvent])] = [:]
+
+    private func splitASSHeader(_ extradata: Data, streamIndex: Int) -> (String?, [ASSHeaderEvent]) {
+        assHeaderSplitLock.lock()
+        if let cached = assHeaderSplits[streamIndex], cached.extradata == extradata {
+            assHeaderSplitLock.unlock()
+            return (cached.header, cached.events)
+        }
+        assHeaderSplitLock.unlock()
+        // MKV CodecPrivate is frequently NUL-terminated; strip NULs so libass
+        // (C-string-style parser) doesn't silently stop before host-appended content.
+        var header: String? = nil
+        var events: [ASSHeaderEvent] = []
+        if let text = String(data: extradata, encoding: .utf8)?.replacingOccurrences(of: "\0", with: "") {
+            (header, events) = ASSHeaderEvents.split(text)
+        }
+        assHeaderSplitLock.lock()
+        assHeaderSplits[streamIndex] = (extradata, header, events)
+        assHeaderSplitLock.unlock()
+        return (header, events)
+    }
+
     private func trackInfo(from stream: UnsafeMutablePointer<AVStream>, index: Int) -> TrackInfo {
         let codecpar = stream.pointee.codecpar!
         let codecName: String
@@ -2582,16 +2607,14 @@ public final class Demuxer: @unchecked Sendable {
         // ASS/SSA codec extradata = script header ([Script Info] + [V4+ Styles] +
         // [Events] format line). Surfaced for LoadOptions.preserveASSMarkup hosts.
         var assHeader: String? = nil
+        var headerEvents: [ASSHeaderEvent] = []
         let codecID = codecpar.pointee.codec_id
         let isAudio = codecpar.pointee.codec_type == AVMEDIA_TYPE_AUDIO
         if codecID == AV_CODEC_ID_ASS || codecID == AV_CODEC_ID_SSA,
            let extradata = codecpar.pointee.extradata,
            codecpar.pointee.extradata_size > 0 {
             let bytes = Data(bytes: extradata, count: Int(codecpar.pointee.extradata_size))
-            // MKV CodecPrivate is frequently NUL-terminated; strip NULs so libass
-            // (C-string-style parser) doesn't silently stop before host-appended content.
-            assHeader = String(data: bytes, encoding: .utf8)?
-                .replacingOccurrences(of: "\0", with: "")
+            (assHeader, headerEvents) = splitASSHeader(bytes, streamIndex: index)
         }
 
         var info = TrackInfo(
@@ -2615,6 +2638,7 @@ public final class Demuxer: @unchecked Sendable {
             profile: VideoStreamFormat.profileName(codecID: codecID, profile: codecpar.pointee.profile)
         )
         if let title, !title.isEmpty { info.sourceTitle = title }
+        info.headerEvents = headerEvents
         return info
     }
 
@@ -3518,6 +3542,55 @@ public final class Demuxer: @unchecked Sendable {
         defer { accessLock.unlock() }
         guard let ctx = formatContext else { return -1 }
         return av_find_default_stream_index(ctx)
+    }
+
+    /// The stream a side reader should measure a seek to `seconds` against, chosen from the subtitle
+    /// streams it reads (`candidates`). -1 hands the choice to libavformat (video in practice).
+    ///
+    /// AE#1142: an anchor is only usable where its own index reaches. `matroska_read_seek` clamps
+    /// the target up to the anchor's FIRST entry, so a forced track whose first cue is at 900 s
+    /// sent a seek to 6 s to 900 s and nothing in between was read; at or past its LAST entry it
+    /// parses clusters forward until a new one appears, which for a track with no later cue is a
+    /// read to EOF. `mov_seek_stream` clamps to sample 0 the same way. And a usable sparse anchor
+    /// still lands on ITS last cue before the target, which can be minutes back.
+    ///
+    /// The rule is therefore this. Among the streams whose index brackets the target, the earliest
+    /// landing inside `landingWindowSeconds` wins, which keeps a line that is still on screen
+    /// (#234). Without one it is -1: a landing further back is a line that has ended, and video
+    /// lands next to the target. Streams with no index entries (nothing parsed yet, or a container
+    /// that builds it while reading) keep the old rule, the lowest index, but only when no
+    /// candidate has an index.
+    func sideReaderSeekAnchor(among candidates: some Sequence<Int32>, forSeconds seconds: Double,
+                              landingWindowSeconds: Double = AetherEngine.subtitleDrainBackscanSeconds)
+        -> Int32 {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        guard let ctx = formatContext else { return -1 }
+        var unindexed: Int32?
+        var anyIndexed = false
+        var earliestInWindow: (index: Int32, landing: Double)?
+        for index in candidates.sorted() {
+            guard index >= 0, index < Int32(ctx.pointee.nb_streams),
+                  let stream = ctx.pointee.streams[Int(index)] else { continue }
+            let count = avformat_index_get_entries_count(stream)
+            guard count > 0 else {
+                if unindexed == nil { unindexed = index }
+                continue
+            }
+            anyIndexed = true
+            let tb = stream.pointee.time_base
+            guard let target = Self.ticks(forSeconds: seconds, timeBase: tb) else { continue }
+            let found = av_index_search_timestamp(stream, target, AVSEEK_FLAG_BACKWARD)
+            guard found >= 0, found < count - 1,
+                  let entry = avformat_index_get_entry(stream, found) else { continue }
+            let landing = Double(entry.pointee.timestamp) * Double(tb.num) / Double(tb.den)
+            if seconds - landing <= landingWindowSeconds,
+               earliestInWindow.map({ landing < $0.landing }) ?? true {
+                earliestInWindow = (index, landing)
+            }
+        }
+        if let pick = earliestInWindow { return pick.index }
+        return anyIndexed ? -1 : (unindexed ?? -1)
     }
 
     /// Seek with AVIO read deadline. Returns true if completed; false if aborted.
