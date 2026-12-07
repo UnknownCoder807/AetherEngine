@@ -5720,7 +5720,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         defer { lease.release() }
 
         let delegate = ProbeDelegate(extraHeaders: headers(for: request.url), diagnosticContext: diagnosticContext)
-        let task = (probeRequestSession ?? Self.probeSession).dataTask(with: request)
+        let task = (probeRequestSession ?? sharedSessions.probe.session).dataTask(with: request)
         task.delegate = delegate
         let semaphore = DispatchSemaphore(value: 0)
         delegate.onCompletion = { [weak self] response in
