@@ -447,6 +447,7 @@ Current rule: [architecture-software.md › Deinterlace timing log](architecture
 - The copy out of FFmpeg's pool costs about a third of the graph at 1080i (3.9 ms for two output frames).
 - `decode` is this thread's wait in libavcodec, not the decode itself: MPEG-2 decodes on frame threads.
 - None of this is an Apple TV figure. The decoder thread's share of a 16.7 ms field interval is what an Apple TV log should be read against.
+- The table predates FFmpegBuild 4.0.1 (AE#1193), whose `bwdif_videotoolbox` reads integer texture views and runs one lane for luma. Run through the FFmpeg CLI on an M1, that took 1080i NV12 at field rate from about 6.1 to 3.7 ms per input frame, with the same frames. The `pull` column above has not been measured again.
 
 ### Segment cutting by decode time
 
@@ -695,6 +696,25 @@ Current rule: [api.md › upscalesFullHDVideo](api.md#upscalesfullhdvideo).
 | 1920x1080 H.264, TrueHD Atmos rendered to a 5.1.2 PCM bed, Atmos activator on | 23.976 fps | 7.5 to 7.8 ms | 2.8 to 3.1 ms | 0 |
 
 Line art on the same box and source size reads 20 to 22 ms of GPU at 24 fps. The GPU times are paced readings, so the governor's lower clock is in them.
+
+**One kernel per plane.** Measured on 2026-12-06, M1 Max, macOS 27.2.1. The stage first ran two kernels per plane (a row pass into a float32 texture, then a column pass), with `float4` arithmetic on every plane. Fusing the two passes per plane, with one lane for luma and two for CbCr, gives the same output bit for bit and takes 43% off the GPU time. A standalone harness ran the shipped and the new kernels on the same IOSurface frames (one frame from each of three xiph.org scenes, 300 timed runs each), and compared every output sample:
+
+| 1920x1080 to 3840x2160 | Two passes, `float4` | Fused | Change |
+|---|---|---|---|
+| GPU per frame, 10-bit, back to back | 0.43 ms | 0.24 ms | -43% |
+| GPU per frame, 8-bit, back to back | 0.40 ms | 0.24 ms | -39% |
+| GPU per frame, 10-bit, paced at 24 fps | 0.88 ms | 0.55 ms | -38% |
+
+| Step on the way | GPU, 10-bit | Exact |
+|---|---|---|
+| One lane for luma, two for CbCr, still two passes | 0.37 ms | yes |
+| Plus two outputs per thread | 0.32 ms | yes |
+| Fused, 32 x 64 tile (shipped) | 0.24 ms | yes |
+| Luma and chroma dispatched concurrently | no gain | yes |
+
+- On an M1 (2026-12-07, `aetherctl bench`), the GPU median went from 1.90 to 1.05 ms per frame and the wall time from 2.38 to 1.43 ms.
+- Exact at 1916x1036, 1920x800, 1440x1080, 1919x1079 and 1281x721 sources, and a 2560x1440 target, 8 and 10-bit. Not one sample differs. `LanczosFusedKernelTests` keeps that check in the suite, for the 32 x 64 tile and the 32 x 32 tile that A8 and A10X GPUs take (16 KB of threadgroup memory).
+- The saving is mostly memory traffic. The temp textures were 25 MB per frame written and read back at 3840 wide. An Apple TV has far less bandwidth than an M1 Max, so its gain may differ either way. Not measured there yet.
 
 ### Bed regression in a Debug build (AE#1106)
 
