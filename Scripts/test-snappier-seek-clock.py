@@ -9,15 +9,15 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'Sources/AetherEngine/Native/SoftwarePlaybackHost.swift').read_text()
 
 
-def block(signature):
-    start = source.index(signature)
-    opening = source.index('{', start)
+def block(signature, text=source):
+    start = text.index(signature)
+    opening = text.index('{', start)
     depth = 1
     end = opening + 1
     while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
+        depth += (text[end] == '{') - (text[end] == '}')
         end += 1
-    return source[start:end]
+    return text[start:end]
 
 
 harness = '''import Foundation
@@ -54,6 +54,9 @@ final class SoftwareClockHarness {
     func currentRate() -> Float { playing ? 1 : 0 }
     func freeParkedVideo() {}
     func noteRebuffering(_ value: Bool) { publishedBuffering.append(value) }
+    func publishRebufferProgress(_ progress: RebufferProgress, flag: Bool? = nil) {
+        if let flag { noteRebuffering(flag) }
+    }
     CLOCK_ACTION
     func completeSeek(generation gen: UInt64 = 1) {
         SEEK_RESET
@@ -75,6 +78,9 @@ let package = Package(name: "SnappierClock", platforms: [.macOS(.v15)], targets:
 ])
 ''')
     shutil.copy(root / 'Sources/AetherEngine/Native/AudioLookahead.swift', sources)
+    progress = (root / 'Sources/AetherEngine/RebufferProgress.swift').read_text()
+    (sources / 'RebufferProgress.swift').write_text(
+        'import Foundation\n' + block('public struct RebufferProgress', progress) + '\n')
     (sources / 'SoftwareClockHarness.swift').write_text(harness)
     shutil.copy(root / 'Tests/AetherEngineTests/AudioLookaheadTests.swift', tests)
     shutil.copy(root / 'Scripts/tests/SnappierSeekClockTests.swift', tests)
