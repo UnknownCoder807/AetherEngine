@@ -1,5 +1,5 @@
 #if os(tvOS)
-import Synchronization
+import os
 
 /// Tracks the pump threads and seek restarts borrowing one HLS session's resources.
 /// A retired producer can still be running after its replacement is installed.
@@ -10,7 +10,7 @@ final class HLSProducerLifetime: Sendable {
         var onDrain: (@Sendable () -> Void)?
     }
 
-    private let state = Mutex(State())
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     func begin() -> Bool {
         state.withLock { state in
