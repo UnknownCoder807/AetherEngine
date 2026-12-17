@@ -12,6 +12,53 @@ the public-API contract.
 
 ### Added
 
+- **`aetherctl --host-calls rescrub`**: a second seek one second after the first, while that one still loads. It
+  reports how long until playback runs at the second target. See [docs/cli.md](docs/cli.md).
+
+### Changed
+
+- **A frame-accurate still just ahead of the last one no longer re-decodes the whole GOP (AetherPlayer#21).**
+  `FrameExtractor.preview` and `snapshot` flushed the decoder and sought back to the keyframe for every request, so a
+  slow scrub through a file with a long GOP decoded the same frames again at each step. A request up to 2 s after
+  the previous one in the same mode now keeps decoding from there, and one that lands on the last frame returns it
+  without a decode. Backwards and longer jumps seek as before.
+- **The startup `[FFmpeg]` check now catches a second FFmpeg with the same major version (AE#1281).** It used to
+  compare only major versions, so an app linking VLCKit 4 (same majors, no libzvbi) passed, and teletext tracks
+  silently got no decoder. The check now also asks dyld which binary serves each library and logs an `ERROR:` when
+  it is not FFmpegBuild's `AetherLib*` framework.
+
+### Fixed
+
+- **The player no longer freezes for 2 to 5 s right after playback starts while the audio route comes up
+  (AE#1287, reported by @l984-451).** The `audioRoute` log lines read `AVAudioSession` on the main actor at
+  `readyToPlay`, 2.5 s after the first `.playing`, at a software session's start and on every route change. Those
+  are the moments HDMI or AirPlay renegotiates, and the audio server then takes seconds to answer. All of these
+  reads, the session reads of the interruption lines and the route reads of the two native downmix warnings, now run on one serial background queue. The lines
+  are unchanged. See
+  [Architecture › Audio route lines](docs/architecture-native.md#audio-route-lines).
+
+- **The silent Atmos stream and the software path's clock start no longer read the audio route on the main actor
+  (AE#1287).** `AtmosOutputActivator` read the route's ports on every play, pause and route change, and a software
+  seek or resume read the output latency while holding the audio output's lock. Both happen while HDMI
+  renegotiates. Both now read a route cache that is filled off the main actor at engine setup, when the session goes
+  active and on every route change.
+
+- **RealVideo B pictures play at their own time (FFmpegBuild 4.1.4).** The `.rm` / `.rmvb` demuxer asks for
+  timestamp parsing, but FFmpegBuild left the `rv34` parser out, so a B picture carried the time of the reference
+  picture after it plus 1 to 3 ms, and several pictures competed for one refresh. FFmpegBuild 4.1.4 builds the
+  parser in (FFmpegBuild#17). A synthetic RealMedia stream checks the times through peek and read (AE#1286, thanks
+  @orut34iop).
+- **On the software route, a seek made while the previous one is still loading no longer waits for it.** The read for
+  the old position held the demuxer's lock until its first bytes arrived, and only then could the new seek reposition.
+  A cache-miss seek now ends that packet read first, and the read lifts the interrupt as it returns. A reposition or
+  Matroska Cues load in progress is never cut, and a queued seek that a newer one replaced no longer runs. Measured
+  with `aetherctl --sw --host-calls rescrub` against an origin that holds every new range 6 s: playing again at the
+  second target after 2.9 to 3.0 s, instead of 9.2 to 9.5 s.
+
+## [7.83.1] - 2026-12-15
+
+### Added
+
 - **A subtitle track that gets no decoder now says why (AE#1281).** The drain line only read `outcome=noDecoder`, and
   none of the steps that can refuse a decoder wrote anything, so a DVB teletext track that never showed a cue could
   not be told apart from a missing codec. A `#1281 subtitle decoder refused` line now names the step and, for an open

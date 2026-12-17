@@ -1953,9 +1953,9 @@ final class SoftwarePlaybackHost {
         refreshSnapKeyframes()
         // AE#395: the route this session plays into, the counterpart of the native host's line. Without
         // it a silent software session on a long-latency route and an audible one on HDMI log the same.
-        if let route = AudioRouteDescription.current() {
-            EngineLog.emit("[SoftwarePlaybackHost] audioRoute \(route) (session start, live=\(isLive))",
-                           category: .swPlayback)
+        // Read off the main actor (AE#1287).
+        AudioRouteDescription.log(category: .swPlayback) { [isLive] in
+            "[SoftwarePlaybackHost] audioRoute \($0) (session start, live=\(isLive))"
         }
 
         // Reset the live feeder state for the new session.
@@ -2962,6 +2962,10 @@ final class SoftwarePlaybackHost {
             // existing frontier; seeking it too would duplicate or skip already retained packets.
             outcome = .landed
         } else {
+            // The read in flight is for a position this seek replaced, and its result is already
+            // stale. Without the interrupt, a seek made while the previous one was still loading
+            // waited on the demuxer's lock until that old position's first bytes arrived.
+            dem.interruptParkedPacketRead()
             outcome = await reposition(dem, sourceSeconds, Self.seekBudgetSeconds, seekQueue,
                 { [weak self] in
                     self?.seekGeneration != generation || (self?.stopRequested ?? true)
