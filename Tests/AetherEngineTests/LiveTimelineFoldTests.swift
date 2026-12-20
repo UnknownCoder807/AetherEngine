@@ -94,4 +94,60 @@ struct LiveTimelineFoldTests {
         #expect(fold.observe(.audio, rawSeconds: 15) == nil)
         #expect(fold.offsetSeconds(for: .audio) == 0)
     }
+
+    @Test("Aligned episode starts preserve A/V timing across repeated short audio tails",
+          arguments: [0.3, 0.92, 1.2])
+    func episodeRestarts(gap: Double) {
+        var fold = LiveTimelineFold()
+        for _ in 0..<2 {
+            for second in 2...14 {
+                fold.observe(.video, rawSeconds: Double(second))
+                fold.observe(.audio, rawSeconds: Double(second) - gap)
+            }
+            fold.observe(.video, rawSeconds: 14.875)
+            fold.observe(.audio, rawSeconds: 15 - gap - 0.021)
+            fold.observe(.audio, rawSeconds: 15 - gap)
+            fold.observe(.video, rawSeconds: 15)
+            fold.observe(.video, rawSeconds: 1.44)
+            // The muxer can deliver more video before the first new audio packet.
+            fold.observe(.video, rawSeconds: 1.82)
+            let seam = fold.observe(.audio, rawSeconds: 1.42)
+            #expect(seam?.adopted == true)
+            #expect(fold.offsetSeconds(for: .audio) == fold.offsetSeconds(for: .video))
+        }
+    }
+
+    @Test("Different restart clocks retain independent offsets")
+    func differentRestarts() {
+        var fold = LiveTimelineFold()
+        fold.observe(.video, rawSeconds: 30)
+        fold.observe(.audio, rawSeconds: 30)
+        fold.observe(.video, rawSeconds: 1.44)
+        let seam = fold.observe(.audio, rawSeconds: 3.44)
+        #expect(seam?.adopted == false)
+        #expect(fold.offsetSeconds(for: .audio) == 3.44 - 30)
+    }
+
+    @Test("An audio-first restart cannot rewind an already delivered video tail")
+    func audioFirstRestart() throws {
+        var fold = LiveTimelineFold()
+        fold.observe(.video, rawSeconds: 30)
+        fold.observe(.audio, rawSeconds: 28.8)
+        fold.observe(.audio, rawSeconds: 1.42)
+        let restart = fold.observe(.video, rawSeconds: 1.44)
+        let seam = try #require(restart)
+        #expect(!seam.adopted)
+        #expect(LiveTimelineFold.logLine(seam, number: 2, route: "reader").contains("warning"))
+    }
+
+    @Test("Old unmatched starts expire before a later independent restart")
+    func staleRestart() {
+        var fold = LiveTimelineFold()
+        fold.observe(.video, rawSeconds: 30)
+        fold.observe(.audio, rawSeconds: 28.8)
+        fold.observe(.video, rawSeconds: 1.44)
+        fold.observe(.video, rawSeconds: 7)
+        fold.observe(.video, rawSeconds: 12)
+        #expect(fold.observe(.audio, rawSeconds: 1.42)?.adopted == false)
+    }
 }

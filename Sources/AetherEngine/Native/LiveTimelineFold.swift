@@ -22,14 +22,16 @@ struct LiveTimelineFold: Sendable {
         let offsetSeconds: Double
         /// The offset was taken over from the other stream, which had already crossed this seam.
         let adopted: Bool
+        let restartMismatchSeconds: Double?
         var deltaSeconds: Double { rawSeconds - previousSeconds }
     }
 
     static let thresholdSeconds = 10.0
-    /// How close a seam's own estimate has to come to the other stream's offset to count as the same
-    /// seam. The estimate is off by one packet's spacing at most on a clean splice, and two unrelated
-    /// seams are at least `thresholdSeconds` apart, so a second leaves room either way.
+    /// Ordinary splices can differ by a packet spacing in the two offset estimates.
     static let adoptToleranceSeconds = 1.0
+    /// Compare the first PTS on each new clock, allowing for AAC priming and video reordering.
+    private static let restartToleranceSeconds = 0.25
+    private var pendingRestart: (stream: Stream, raw: Double)?
 
     private struct Track {
         var previousRaw = Double.nan
@@ -51,6 +53,7 @@ struct LiveTimelineFold: Sendable {
             + "delta=\(String(format: "%.2f", seam.deltaSeconds))s -> "
             + "offset=\(String(format: "%.2f", seam.offsetSeconds))s"
             + (seam.adopted ? " (adopted from the other stream)" : "")
+            + (seam.restartMismatchSeconds.map { " [warning: independent restart, offset gap=\($0)s]" } ?? "")
             + " (timeline held continuous)"
             + (number == loggedSeamCap ? " [further seams unlogged]" : "")
     }
@@ -73,18 +76,33 @@ struct LiveTimelineFold: Sendable {
             // A stream's first packet starts on whatever axis the other one already folded onto, which is
             // what a single shared offset gave it before.
             track.offset = other.offset
+            pendingRestart = nil
             return nil
         }
         let delta = rawSeconds - track.previousRaw
         guard abs(delta) >= Self.thresholdSeconds else {
+            if let pendingRestart, pendingRestart.stream == stream,
+               abs(rawSeconds - pendingRestart.raw) >= Self.thresholdSeconds {
+                self.pendingRestart = nil
+            }
             if delta > 0 { track.interval = delta }
             return nil
         }
         let expected = track.previousRaw + track.interval
         let estimate = track.offset + (rawSeconds - expected)
-        let adopted = !other.previousRaw.isNaN && abs(estimate - other.offset) < Self.adoptToleranceSeconds
+        let gap = estimate - other.offset
+        let backward = delta < 0
+        let partner = pendingRestart.flatMap { $0.stream == stream ? nil : $0.raw }
+        let paired = backward && partner != nil
+        // Unequal file tails bias the estimates. Share the first clock when the new starts
+        // agree and the shorter track can advance without replaying already emitted time.
+        let aligned = partner.map { abs(rawSeconds - $0) < Self.restartToleranceSeconds } ?? false
+        let canAdvance = backward && aligned && gap >= 0 && gap < Self.thresholdSeconds
+        let adopted = other.previousRaw.isFinite && (abs(gap) < Self.adoptToleranceSeconds || canAdvance)
+        pendingRestart = backward && !paired && !adopted ? (stream, rawSeconds) : nil
         track.offset = adopted ? other.offset : estimate
         return Seam(stream: stream, previousSeconds: track.previousRaw, rawSeconds: rawSeconds,
-                    offsetSeconds: track.offset, adopted: adopted)
+                    offsetSeconds: track.offset, adopted: adopted,
+                    restartMismatchSeconds: paired && !adopted ? abs(gap) : nil)
     }
 }
