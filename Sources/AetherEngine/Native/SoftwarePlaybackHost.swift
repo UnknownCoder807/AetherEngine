@@ -5073,17 +5073,23 @@ final class SoftwarePlaybackHost {
                     }
                     let maximumWait: TimeInterval?
                     if parkedVideo.isEmpty {
-                        // AE#1121: Live wakes when its clock would reach the underrun point, so the
-                        // pause at the top of the next iteration catches a stalled source. Background
-                        // audio never takes that pause, so it keeps sleeping until data arrives.
-                        maximumWait = directLiveSource == nil ? nil
-                            : AudioLookaheadPolicy.directLiveSourceWaitSeconds(
+                        // Once the last parked frame drains, a VOD read can outlive
+                        // all queued audio. Wake to check the clock even if the reader
+                        // is still reconnecting. Keep the existing VOD pause arm.
+                        #if os(tvOS)
+                        let monitorUnderrun = directLiveSource != nil || (decoupleAudio && !rebuffering)
+                        #else
+                        let monitorUnderrun = directLiveSource != nil
+                        #endif
+                        maximumWait = monitorUnderrun
+                            ? AudioLookaheadPolicy.directLiveSourceWaitSeconds(
                                 clockArmed: clockArmed(),
                                 clockRunning: isPlaying() && !backgroundAudioOnly()
                                     && (audioOutput?.rate ?? 0) != 0,
                                 lastFedAudioPTS: lastEnqueuedAudioPtsSec,
                                 clockSeconds: audioOutput?.currentTimeSeconds ?? .nan,
                                 rate: currentRate())
+                            : nil
                     } else if directLiveSource != nil {
                         maximumWait = readyVideo ? 0 : 0.01
                     } else {

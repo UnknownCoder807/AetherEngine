@@ -190,6 +190,23 @@ struct AudioLookaheadStateTests {
         #expect(directLive(fed: .nan, clock: 3.0, dry: true) == .none)
     }
 
+    @Test("VOD can pause before queued audio drains during a blocked read")
+    func vodUnderrunDuringReconnect() throws {
+        let clock = 400.84
+        let audio = 401.18
+        let wait = try #require(AudioLookaheadPolicy.directLiveSourceWaitSeconds(
+            clockArmed: true, clockRunning: true, lastFedAudioPTS: audio, clockSeconds: clock, rate: 1))
+        let wake = clock + wait + 0.001
+        #expect(wake < audio)
+        #expect(AudioLookaheadPolicy.pauseArmOpens(wasOpen: true, lead: audio - wake))
+        #expect(AudioLookaheadPolicy.clockAction(
+            rebuffering: false, lastFedAudioPTS: audio, clockSeconds: wake,
+            atRingEnd: true, sourceEnded: false) == .pauseForRebuffer)
+        #expect(AudioLookaheadPolicy.clockAction(
+            rebuffering: true, lastFedAudioPTS: wake + 2.1, clockSeconds: wake,
+            atRingEnd: true, sourceEnded: false) == .resume)
+    }
+
     @Test("AE#1121: the source wait ends where the running clock would reach the underrun lead")
     func directLiveWaitEndsAtUnderrun() throws {
         let wait = try #require(AudioLookaheadPolicy.directLiveSourceWaitSeconds(
