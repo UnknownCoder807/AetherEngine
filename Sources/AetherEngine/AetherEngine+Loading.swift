@@ -2662,6 +2662,9 @@ extension AetherEngine {
         // clock reloaded the session in the meantime. Gated on the engine's own `.playing`: a paused
         // engine refilling stays `.paused`.
         host.$isRebuffering
+            .combineLatest(host.$isVideoStarved)
+            .map { $0 || $1 }
+            .removeDuplicates()
             .sink { [weak self] rebuffering in
                 guard let self else { return }
                 if case .error = self.state { return }

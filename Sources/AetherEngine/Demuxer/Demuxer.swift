@@ -1195,7 +1195,7 @@ public final class Demuxer: @unchecked Sendable {
             routesDiscMediaType: routesDiscMediaType,
             liveReopenURL: isLive ? openProfile.liveReopenURL : nil
         )
-        #if os(tvOS)
+        #if os(iOS) || os(tvOS)
         if openProfile.readerLabel == DemuxerOpenProfile.playback.readerLabel {
             reader.enableVODSessionRecovery()
         }

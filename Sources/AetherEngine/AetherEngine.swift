@@ -7740,7 +7740,7 @@ public final class AetherEngine: ObservableObject {
         // #882: the software pumps keep their rebuffer hold across a pause, and pause() cleared the level,
         // so a play into a hold carries no edge. Re-read it, or the phase reads `.playing` until the hold ends.
         if let softwareHost {
-            isBuffering = state == .playing && softwareHost.isRebuffering
+            isBuffering = state == .playing && softwareHost.isWaitingForMedia
         }
         // A resume that leaves `state` at `.playing` (the end of an audio interruption) restarts the
         // renderer without a state change; the Atmos output activator follows the renderer, so tell it.
@@ -8700,6 +8700,9 @@ public final class AetherEngine: ObservableObject {
         // to end. The native path already reconciles its own level in reconcileNativeSeekTransport.
         if audioAVPlayerActive, let host = audioAVPlayerHost {
             isBuffering = state == .playing && host.isRebuffering
+        } else if let softwareHost {
+            // A hold may have started during the seek, with no second edge at landing.
+            isBuffering = state == .playing && softwareHost.isWaitingForMedia
         }
         setProgrammaticSeek(inFlight: false, target: nil)
         // `sourceTime` is the on-screen frame (#49/#123): the honest landing position, which keyframe

@@ -190,12 +190,24 @@ struct AudioLookaheadStateTests {
         #expect(directLive(fed: .nan, clock: 3.0, dry: true) == .none)
     }
 
+    @Test("A VOD wait rechecks a changing rate and leaves unarmed clocks alone")
+    func vodWait() {
+        #expect(AudioLookaheadPolicy.vodSourceWaitSeconds(
+            clockArmed: false, lastFedAudioPTS: 10, clockSeconds: 9, rate: 1) == nil)
+        #expect(AudioLookaheadPolicy.vodSourceWaitSeconds(
+            clockArmed: true, lastFedAudioPTS: .nan, clockSeconds: 9, rate: 1) == nil)
+        for rate: Float in [0, 1, 2] {
+            #expect(AudioLookaheadPolicy.vodSourceWaitSeconds(
+                clockArmed: true, lastFedAudioPTS: 14, clockSeconds: 9, rate: rate) == 0.25)
+        }
+    }
+
     @Test("VOD can pause before queued audio drains during a blocked read")
     func vodUnderrunDuringReconnect() throws {
         let clock = 400.84
         let audio = 401.18
-        let wait = try #require(AudioLookaheadPolicy.directLiveSourceWaitSeconds(
-            clockArmed: true, clockRunning: true, lastFedAudioPTS: audio, clockSeconds: clock, rate: 1))
+        let wait = try #require(AudioLookaheadPolicy.vodSourceWaitSeconds(
+            clockArmed: true, lastFedAudioPTS: audio, clockSeconds: clock, rate: 1))
         let wake = clock + wait + 0.001
         #expect(wake < audio)
         #expect(AudioLookaheadPolicy.pauseArmOpens(wasOpen: true, lead: audio - wake))

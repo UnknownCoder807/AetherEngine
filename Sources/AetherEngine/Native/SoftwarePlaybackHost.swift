@@ -217,6 +217,16 @@ final class SoftwarePlaybackHost {
     /// to `.stalled`, and a host app watching the clock had nothing to tell a paused source from a
     /// dead session.
     @Published private(set) var isRebuffering: Bool = false
+    // A video-only stall must not acquire the audio pump's clock hold.
+    @Published private(set) var isVideoStarved = false
+    private var frameProgress = VODFrameProgress()
+    var isWaitingForMedia: Bool { isRebuffering || isVideoStarved }
+
+    private func resetFrameProgress() {
+        frameProgress = VODFrameProgress()
+        if isVideoStarved { isVideoStarved = false }
+    }
+
     /// AE#1168: how far the hold behind `isRebuffering` is from resuming. Written by the pump that holds
     /// the clock, cleared with the flag. The engine reads it only while it reports a rebuffer, so a
     /// reading that lands after the clear is never shown.
@@ -2098,6 +2108,12 @@ final class SoftwarePlaybackHost {
 
     // MARK: - Transport
 
+    // A speed change or a user pause/play must not release a dry VOD
+    // clock. Only the pump knows when its existing resume lead has returned.
+    private var vodClockHeld: Bool {
+        !isLive && vodPacketReadAhead != nil && demuxDiag.snapshot.rebuffering
+    }
+
     func play() {
         guard !stopRequested, failure == nil else { return }
         renderer.recoverAfterSuspensionIfNeeded()
@@ -2116,7 +2132,7 @@ final class SoftwarePlaybackHost {
         case .resumeHostPause:
             pausedByHost = false
             _ = takePausedBeforeFirstFrame()
-            if clockArmed {
+            if clockArmed, !vodClockHeld {
                 audioOutput?.setRate(lastRate)
             }
         case .restartStalledClock:
@@ -2252,6 +2268,7 @@ final class SoftwarePlaybackHost {
     }
 
     func pause() {
+        resetFrameProgress()
         // Latch even before arming: stale decoder and rebuffer work cannot restart the clock
         // after this pause while the host publishes its transport state.
         audioOutput?.setPlaybackEnabled(false)
@@ -2782,7 +2799,7 @@ final class SoftwarePlaybackHost {
         // seekClock picks up lastRate instead (#107).
         // AE#1190 review: not inside a seek window either, where the clock is flushed and about to be
         // re-anchored; the landing arms at `lastRate`. Same guard as the audio host.
-        if clockArmed, isPlaying {
+        if clockArmed, isPlaying, !vodClockHeld {
             audioOutput?.setRate(newRate)
         }
     }
@@ -2878,6 +2895,7 @@ final class SoftwarePlaybackHost {
                                                   seekInFlight: seekInFlight,
                                                   inFlightIntent: inFlightSeekResumeIntent)
         inFlightSeekResumeIntent = wasPlaying
+        resetFrameProgress()
         isPlaying = false
 
         #if DualLayerDolbyVision
@@ -3301,6 +3319,7 @@ final class SoftwarePlaybackHost {
         stopRequested = true
         pausedBeforeFirstFrame = false
         isPlaying = false
+        resetFrameProgress()
         isRebuffering = false
         rebufferProgress = nil
         seekInFlight = false
@@ -5065,7 +5084,7 @@ final class SoftwarePlaybackHost {
             do {
                 if let readAhead {
                     let readyVideo = parkedVideo.first.map { mayDecodeVideoPacket($0) } ?? false
-                    if directLiveSource != nil {
+                    if directLiveSource != nil || decoupleAudio {
                         // The empty-source wait may last indefinitely; publish the final drain
                         // before sleeping so SWDiag does not retain an already-consumed packet.
                         diag?.update(lastAudioPts: diagAudioPtsSec, parked: parkedVideo.count,
@@ -5076,20 +5095,21 @@ final class SoftwarePlaybackHost {
                         // Once the last parked frame drains, a VOD read can outlive
                         // all queued audio. Wake to check the clock even if the reader
                         // is still reconnecting. Keep the existing VOD pause arm.
-                        #if os(tvOS)
-                        let monitorUnderrun = directLiveSource != nil || (decoupleAudio && !rebuffering)
-                        #else
-                        let monitorUnderrun = directLiveSource != nil
-                        #endif
-                        maximumWait = monitorUnderrun
-                            ? AudioLookaheadPolicy.directLiveSourceWaitSeconds(
+                        if directLiveSource != nil {
+                            maximumWait = AudioLookaheadPolicy.directLiveSourceWaitSeconds(
                                 clockArmed: clockArmed(),
                                 clockRunning: isPlaying() && !backgroundAudioOnly()
                                     && (audioOutput?.rate ?? 0) != 0,
                                 lastFedAudioPTS: lastEnqueuedAudioPtsSec,
                                 clockSeconds: audioOutput?.currentTimeSeconds ?? .nan,
                                 rate: currentRate())
-                            : nil
+                        } else if decoupleAudio && !rebuffering && !backgroundAudioOnly() {
+                            maximumWait = AudioLookaheadPolicy.vodSourceWaitSeconds(
+                                clockArmed: clockArmed(), lastFedAudioPTS: lastEnqueuedAudioPtsSec,
+                                clockSeconds: audioOutput?.currentTimeSeconds ?? .nan, rate: currentRate())
+                        } else {
+                            maximumWait = nil
+                        }
                     } else if directLiveSource != nil {
                         maximumWait = readyVideo ? 0 : 0.01
                     } else {
@@ -5568,7 +5588,18 @@ final class SoftwarePlaybackHost {
                 self.pollAudioRendererStatus(aOut.renderer.status)
                 // Counted while the queue is healthy: by the time a recovery trigger arrives the queue
                 // has failed or been flushed, and the frames the clock passed would be uncounted.
-                _ = self.renderer.presentedFrameCount(clockSeconds: aOut.currentTimeSeconds)
+                let presented = self.renderer.presentedFrameCount(clockSeconds: aOut.currentTimeSeconds)
+                if !self.isLive {
+                    let active = self.isPlaying && self.clockArmed && !self.seekInFlight
+                        && !self.backgroundAudioOnly && !self.appInBackground && !self.stopRequested
+                        && self.failure == nil && !self.didReachEnd && !self.demuxDiag.snapshot.sourceExhausted
+                    let starved = self.frameProgress.stalled(presented: presented, active: active)
+                    if self.isVideoStarved != starved {
+                        self.isVideoStarved = starved
+                        EngineLog.emit("[SWHost] VOD video starvation=\(starved) presented=\(presented) rebuffering=\(self.isRebuffering)",
+                                       category: .swPlayback)
+                    }
+                }
                 // #254: a reposition in flight holds `currentTime` at its target; the synchronizer is
                 // still on the pre-seek anchor and would drag the published position backwards.
                 guard !self.seekInFlight, self.failure == nil else { return }

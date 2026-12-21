@@ -1144,10 +1144,18 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     // only this reader's private session after its last task is cancelled.
     private var recoveredSession: EngineNetwork.Lease?
 
-    /// Called before open for the tvOS playback pump only.
+    /// Called before open for the iOS and tvOS playback pump only.
     func enableVODSessionRecovery() {
         guard !isLive, !heldConnectionEnabled, persistentRequestSession == nil else { return }
         vodRecovery = VODSessionRecovery()
+    }
+
+    /// Caller holds winCond. Never shorten a probe or the open budget.
+    private var vodCheckIntervalLocked: TimeInterval {
+        guard !openPhaseActive, !indexPassActive, !growingSource, !rangeAnswersFabricated,
+              let vodRecovery else { return connStallTimeout }
+        return vodRecovery.checkInterval(normal: connStallTimeout, minimumProgress: Self.minReconnectProgress,
+                                         received: genDeliveredBytes, status: connStatus, retryAfter: connRetryAfter)
     }
 
     private var activePersistentSession: URLSession {
@@ -4978,11 +4986,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             return
         }
         activeTransfer = transfer
+        let firstCheck = vodCheckIntervalLocked
         winCond.unlock()
 
         transfer.startTransfer()
         // #309: from here the generation is watched on wall-clock time, not on consumer cadence.
-        armDeliveryGapWatchdog(generation: generation, after: connStallTimeout)
+        armDeliveryGapWatchdog(generation: generation, after: firstCheck)
         armFirstByteWitness(generation: generation, originURL: requestURLForBudget)
         // #240: not DEBUG-only any more, and it names its reader. This is the line a field report
         // needs to answer "who is on the link": with bounded ranges every 32 MiB refill starts a
@@ -5107,16 +5116,30 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             armDeliveryGapWatchdog(generation: generation, after: connStallTimeout)
             return
         }
-        if gap < connStallTimeout {
+        // Only accelerate a blocked consumer. A full or paused reader still
+        // gets the normal gap budget, even on a retry. Require an entire
+        // short interval of starvation before abandoning a second response.
+        var interval = connStallTimeout
+        if forwardWaitActive, let since = forwardWaitSince {
+            let waiting = Double(DispatchTime.now().uptimeNanoseconds - since.uptimeNanoseconds) / 1e9
+            let early = vodCheckIntervalLocked
+            if early < connStallTimeout, waiting < early {
+                winCond.unlock()
+                armDeliveryGapWatchdog(generation: generation, after: max(0.02, early - waiting))
+                return
+            }
+            interval = early
+        }
+        if gap < interval {
             // Live is never judged: a raw live source arrives at its own bitrate, so the read waits
             // on forward data by design, and a radio or SD channel sits below the floor for good.
-            if !isLive, let trickle = trickleVerdictLocked() {
+            if !isLive, let trickle = trickleVerdictLocked(interval: interval) {
                 endTrickleLocked(generation: generation, transfer: transfer, verdict: trickle)
                 return
             }
             winCond.unlock()
             // Data landed since this closure was scheduled; wait out what is left of the window.
-            armDeliveryGapWatchdog(generation: generation, after: max(0.02, connStallTimeout - gap))
+            armDeliveryGapWatchdog(generation: generation, after: max(0.02, interval - gap))
             return
         }
         connEnded = true
@@ -5156,7 +5179,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// as many AVIO-sized reads as that takes), with a read blocked now and fewer than
     /// `trickleFloorBytes` delivered over the last `connStallTimeout`, ends the generation.
     /// Caller holds `winCond`; records this tick's mark either way.
-    private func trickleVerdictLocked() -> TrickleVerdict? {
+    private func trickleVerdictLocked(interval: TimeInterval) -> TrickleVerdict? {
         let now = DispatchTime.now()
         let bytes = genDeliveredBytes
         trickleSamples.append((now, bytes))
@@ -5164,12 +5187,12 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             Double(now.uptimeNanoseconds - t.uptimeNanoseconds) / 1_000_000_000
         }
         // Keep the newest mark that is at least one period old, and everything after it.
-        if let keep = trickleSamples.lastIndex(where: { seconds(since: $0.at) >= connStallTimeout }), keep > 0 {
+        if let keep = trickleSamples.lastIndex(where: { seconds(since: $0.at) >= interval }), keep > 0 {
             trickleSamples.removeFirst(keep)
         }
-        guard forwardWaitActive, let since = forwardWaitSince, seconds(since: since) >= connStallTimeout,
+        guard forwardWaitActive, let since = forwardWaitSince, seconds(since: since) >= interval,
               let mark = trickleSamples.first, mark.at.uptimeNanoseconds >= since.uptimeNanoseconds,
-              seconds(since: mark.at) >= connStallTimeout else {
+              seconds(since: mark.at) >= interval else {
             return nil
         }
         let span = seconds(since: mark.at)

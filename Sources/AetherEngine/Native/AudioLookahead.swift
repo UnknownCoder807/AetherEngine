@@ -147,6 +147,19 @@ enum AudioLookaheadPolicy {
         return max(untilUnderrun, directLiveMinimumWaitSeconds)
     }
 
+    /// VOD can enter the wait with a preroll or a transient zero renderer
+    /// rate. The clock can start or speed up without a packet arriving, so
+    /// recheck long waits and let the feeder apply its normal pause policy.
+    static func vodSourceWaitSeconds(
+        clockArmed: Bool, lastFedAudioPTS: Double, clockSeconds: Double, rate: Float
+    ) -> TimeInterval? {
+        guard clockArmed, lastFedAudioPTS.isFinite else { return nil }
+        let wait = directLiveSourceWaitSeconds(
+            clockArmed: true, clockRunning: true, lastFedAudioPTS: lastFedAudioPTS,
+            clockSeconds: clockSeconds, rate: rate)
+        return min(wait ?? 0.25, 0.25)
+    }
+
     /// Whether fed audio holds `targetLeadSeconds` over an armed clock: `decide`'s stop. No audio fed yet
     /// counts as lead 0, the most starved state there is.
     static func leadReached(lastFedAudioPTS: Double, clockSeconds: Double, targetLeadSeconds: Double) -> Bool {

@@ -297,6 +297,32 @@ struct TrickleWatchdogTests {
         #expect(retries == (stalls == 2 ? [offset, offset, offset + 4096] : [offset, offset]))
     }
 
+    @Test("A starved continuation with only 4 KB of progress takes the early recovery path",
+          .timeLimit(.minutes(1)))
+    func secondVODStallUsesShortCheck() async throws {
+        let offset = Self.dripOffset
+        let origin = try #require(PacedOrigin(totalSize: Self.totalSize) { start, attempt in
+            guard start == offset, attempt <= 2 else { return .fast }
+            return .silentAfter(bytes: attempt == 1 ? 0 : AVIOReader.rangeCheckBytes + 4096)
+        })
+        defer { origin.stop() }
+        let reader = Self.makeReader(origin, stallTimeout: 10, label: "pump")
+        reader.enableVODSessionRecovery()
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        reader.markOpenPhaseFinished()
+        try await waitFor { !reader.hasLiveConnectionForTesting }
+        let target = Int(Self.firstRange) + 1024 * 1024
+        let read = await Self.readInBackground(reader, bytes: target, sliceCap: 256 * 1024)
+        #expect(read == target)
+        let attempts = origin.requests.filter { $0.start == offset || $0.start == offset + 4096 }
+        try #require(attempts.count == 3)
+        #expect(attempts[1].at.timeIntervalSince(attempts[0].at) >= 9.5)
+        let secondWait = attempts[2].at.timeIntervalSince(attempts[1].at)
+        #expect(secondWait >= 4.9 && secondWait < 9.5)
+        #expect(attempts[2].start == offset + 4096)
+    }
+
     // MARK: - Detection
 
     @Test("a connection trickling far below the floor while a read waits is ended and replaced",

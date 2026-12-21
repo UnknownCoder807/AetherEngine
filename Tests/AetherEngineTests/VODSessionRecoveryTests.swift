@@ -9,6 +9,24 @@ struct VODSessionRecoveryTests {
                                     status: status, retryAfter: retryAfter)
     }
 
+    @Test("Only the second stalled range gets a short delivery check")
+    func secondCheck() {
+        var policy = VODSessionRecovery()
+        func interval(_ received: Int64, status: Int = 206, retryAfter: Double = 0) -> Double {
+            policy.checkInterval(normal: 20, minimumProgress: 512 * 1024, received: received,
+                                 status: status, retryAfter: retryAfter)
+        }
+        #expect(interval(0) == 20)
+        #expect(!replace(&policy, at: 493_330_432))
+        #expect(interval(0, status: 0) == 5)
+        #expect(interval(4096) == 5)
+        #expect(interval(512 * 1024) == 20)
+        #expect(interval(0, status: 429) == 20)
+        #expect(interval(0, retryAfter: 10) == 20)
+        #expect(replace(&policy, at: 493_334_528))
+        #expect(interval(0) == 20)
+    }
+
     @Test("A 4 KB trickle does not mask the second stall, and a seek cannot renew the budget")
     func trickle() {
         var policy = VODSessionRecovery()
