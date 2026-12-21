@@ -1136,8 +1136,32 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     private var deliveryGapEnds = 0
     private var watchdogEndLifetimes: [Double] = []
 
-    /// Caller holds `winCond`. Bounded, since it only feeds `watchdogEndLifetimesForTesting`.
+    // Both the waiting read and the watchdog can time out the same generation.
+    // Decide once, when the existing reconnect ladder actually replaces it.
+    private var stalledGeneration: Int?
+    private var vodRecovery: VODSessionRecovery?
+    // Owned by the demux thread like startPersistentConnection. The lease invalidates
+    // only this reader's private session after its last task is cancelled.
+    private var recoveredSession: EngineNetwork.Lease?
+
+    /// Called before open for the tvOS playback pump only.
+    func enableVODSessionRecovery() {
+        guard !isLive, !heldConnectionEnabled, persistentRequestSession == nil else { return }
+        vodRecovery = VODSessionRecovery()
+    }
+
+    private var activePersistentSession: URLSession {
+        persistentRequestSession ?? recoveredSession?.session ?? sharedSessions.persistent.session
+    }
+
+    /// Sample only while the demux thread is idle.
+    var persistentSessionIDForTesting: ObjectIdentifier {
+        ObjectIdentifier(activePersistentSession)
+    }
+
+    /// Caller holds `winCond`. Keep the lifetime history bounded for diagnostics.
     private func recordWatchdogEndLocked() {
+        stalledGeneration = connGeneration
         if watchdogEndLifetimes.count >= 64 { watchdogEndLifetimes.removeFirst() }
         watchdogEndLifetimes.append(
             Double(DispatchTime.now().uptimeNanoseconds - connStartedAt.uptimeNanoseconds) / 1_000_000_000)
@@ -2720,6 +2744,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         // explicitly. Invalidating used to be what released this connection.
         transfer?.cancelTransfer()
         transfer?.releaseOriginTicket()
+        recoveredSession = nil
     }
 
     // MARK: - Read (called by FFmpeg on demux thread)
@@ -3463,6 +3488,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 enteredForwardWait = true
                 forwardWaitActive = true
                 let signaled = winCond.wait(until: min(Date(timeIntervalSinceNow: connStallTimeout), readDeadline))
+                if !signaled, !isPastReadDeadline, !connEnded, activeTransfer != nil {
+                    stalledGeneration = connGeneration
+                }
                 winCond.unlock()
                 diag.recordStallWait(ms: msSince(waitStart), signaled: signaled)
                 if isReadInterrupted { return totalRead > 0 ? Int32(totalRead) : FFmpegErr.exit }
@@ -4655,6 +4683,8 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     func notePlaybackRepositioned() {
         winCond.lock()
         playbackRepositionPending = true
+        vodRecovery?.resetStreak()
+        stalledGeneration = nil
         winCond.unlock()
     }
 
@@ -4735,6 +4765,16 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
         spillWindowToDetour: Bool = false
     ) {
         winCond.lock()
+        // Keep the buffered window and request its exact continuation, including
+        // the normal overlap check. No player seek, new clock or additional retry.
+        let replaceSession = vodRecovery?.shouldReplaceSession(
+            stalled: stalledGeneration == connGeneration && !openPhaseActive && !indexPassActive
+                && !growingSource && !rangeAnswersFabricated && target < fileSize
+                && target == winStart + Int64(window.count),
+            frontier: target, minimumProgress: Self.minReconnectProgress,
+            status: connStatus, retryAfter: connRetryAfter
+        ) == true
+        stalledGeneration = nil
         connGeneration &+= 1
         let generation = connGeneration
         connHeaderRevision = requestHeaderStore?.revision ?? 0
@@ -4861,6 +4901,15 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
 
         if isClosed || isReadInterrupted { return }
 
+        if replaceSession {
+            // Re-resolve the original source rather than reusing a stalled redirect.
+            // Keep origin accounting, request headers, TLS and proxy configuration.
+            invalidateResolvedURL(reason: "repeated VOD stalls")
+            recoveredSession = EngineNetwork.SharedSession(Self.makePersistentSession).lease()
+            EngineLog.emit(
+                "[AVIOReader] \(label) fresh VOD session after two stalls gen=\(generation) offset=\(target) reader=\(openDiagnosticID)",
+                category: .demux)
+        }
         var request = URLRequest(engineURL: connectionURL(generation: generation))
         // #93 residual: a bounded open connection asks for a finite range so an origin that dribbles
         // the open-ended `bytes=0-` stream serves it as a fast finite GET. The 206 Content-Range still
@@ -4915,7 +4964,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                 ticket: ticket,
                 originURL: requestURLForBudget
             )
-            let task = (persistentRequestSession ?? sharedSessions.persistent.session).dataTask(with: request)
+            let task = activePersistentSession.dataTask(with: request)
             task.delegate = delegate
             transfer = task
         }
@@ -5673,6 +5722,11 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             // Just move the cursor; the read loop decides whether to reconnect.
             // Coalesces the matroska seek-storm on open into minimal reconnects.
             winCond.lock()
+            if position != newPosition {
+                // Software playback seeks via the AVIO cursor, without the HLS reposition hook.
+                vodRecovery?.resetStreak()
+                stalledGeneration = nil
+            }
             position = newPosition
             winCond.broadcast()
             winCond.unlock()
@@ -6274,7 +6328,9 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// Never invalidated while its proxy list stands (AE#1196: a changed
     /// `EngineNetwork.proxyConfigurations` builds a new one, and this one goes when its last reader
     /// has closed). Releasing a connection is `task.cancel()` now, not session teardown.
-    private static let persistentSession = EngineNetwork.SharedSession {
+    private static let persistentSession = EngineNetwork.SharedSession(makePersistentSession)
+
+    private static func makePersistentSession() -> URLSession {
         URLSession(configuration: makeSessionConfig(longLived: true), delegate: EngineTLS.sessionDelegate, delegateQueue: AVIOReader.makePlaybackDelegateQueue())
     }
 

@@ -271,6 +271,32 @@ struct TrickleWatchdogTests {
         return progress
     }
 
+    @Test("Only a second stalled VOD response switches sessions and preserves range continuity",
+          .timeLimit(.minutes(2)), arguments: [1, 2])
+    func vodSessionRecovery(stalls: Int) async throws {
+        let offset = Self.dripOffset
+        let origin = try #require(PacedOrigin(totalSize: Self.totalSize) { start, attempt in
+            guard start == offset, attempt <= stalls else { return .fast }
+            // First response is silent. The second returns the overlap plus only 4 KB.
+            return .silentAfter(bytes: attempt == 1 ? 0 : AVIOReader.rangeCheckBytes + 4096)
+        })
+        defer { origin.stop() }
+        let reader = Self.makeReader(origin, label: "pump")
+        reader.enableVODSessionRecovery()
+        defer { reader.markClosed(); reader.close() }
+        try reader.open()
+        reader.markOpenPhaseFinished()
+        try await waitFor { !reader.hasLiveConnectionForTesting }
+        let original = reader.persistentSessionIDForTesting
+        let target = Int(Self.firstRange) + 1024 * 1024
+        let read = await Self.readInBackground(reader, bytes: target, sliceCap: 256 * 1024)
+        #expect(read == target)
+        #expect(reader.position == Int64(target))
+        #expect((reader.persistentSessionIDForTesting != original) == (stalls == 2))
+        let retries = origin.requests.map(\.start).filter { $0 == offset || $0 == offset + 4096 }
+        #expect(retries == (stalls == 2 ? [offset, offset, offset + 4096] : [offset, offset]))
+    }
+
     // MARK: - Detection
 
     @Test("a connection trickling far below the floor while a read waits is ended and replaced",
