@@ -18,7 +18,7 @@ struct LiveAxisReplayCheck {
         prefix.append(signature.digest)
         guard prefix.count == Self.length else { return false }
         defer { history = [] }
-        guard Set(prefix).count >= 4 else { return false }
+        guard Set(prefix).count == Self.length else { return false }
         for start in 0...(history.count - Self.length) where history[start] == prefix[0] {
             if history[start...].starts(with: prefix) { return true }
         }

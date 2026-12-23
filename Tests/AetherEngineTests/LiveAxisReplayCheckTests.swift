@@ -29,9 +29,9 @@ struct LiveAxisReplayCheckTests {
 
     @Test("A common opening picture, shuffled frames or black screen cannot prove replay")
     func ambiguousResets() {
-        for frames in [[0, 1, 2, 3, 8, 9, 10, 11], [0, 1, 2, 3, 5, 4, 6, 7], Array(repeating: 0, count: 8)] {
+        for frames in [[0, 1, 2, 3, 8, 9, 10, 11], [0, 1, 2, 3, 5, 4, 6, 7], [0, 1, 2, 1, 3, 1, 4, 1], Array(repeating: 0, count: 8)] {
             var check = LiveAxisReplayCheck()
-            let history = Array(0..<8) + Array(repeating: 0, count: 8)
+            let history = Array(0..<8) + [0, 1, 2, 1, 3, 1, 4, 1] + Array(repeating: 0, count: 8)
             check.begin(history: history.map { video($0, dts: 0).digest })
             for frame in frames + Array(0..<8) {
                 let matched = check.confirmsReplay(video(frame, dts: HLSSegmentProducer.mpegTSWrapTicks))
