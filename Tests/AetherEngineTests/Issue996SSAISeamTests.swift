@@ -248,10 +248,11 @@ struct Issue996SSAISeamTests {
 
     /// The field shape end to end: a programme deep into its clock, then the ad's clock restarting
     /// near zero, wrap-corrected by FFmpeg to 2^33 + 1.4 s.
-    @Test("a wrap-corrected clock restart at an HLS seam is cut through, a raw TS still exits")
+    @Test("a wrap-corrected episode change continues on raw TS and HLS")
     func wrapCorrectedRestart() async throws {
         let rawTS = try await run(Self.programmeLate + Self.ad, segmented: false)
-        #expect(rawTS.exit == "sourceReplay", "#405 stays as it was for a continuous transport stream")
+        #expect(rawTS.exit == "eof")
+        #expect(rawTS.lastSoundSeconds > 8)
         let ingest = try await run(Self.programmeLate + Self.ad, segmented: true)
         #expect(ingest.exit == "eof")
         #expect(ingest.lastSoundSeconds > 8, "sound through the ad, got \(ingest.lastSoundSeconds)s")
@@ -264,13 +265,13 @@ struct Issue996SSAISeamTests {
     /// existed: no segment was cut until the 10 s watchdog retuned, at the same seam every time.
     /// The source stays open here, as a live one does, because the end of input released the
     /// buffer and let the tests above pass over the same fault.
-    @Test("a seam behind a truncated outgoing PES keeps cutting while the source stays open")
-    func damagedBoundaryAtSeamDoesNotWedge() async throws {
+    @Test("a seam behind a truncated outgoing PES keeps cutting while the source stays open", arguments: [false, true])
+    func damagedBoundaryAtSeamDoesNotWedge(segmented: Bool) async throws {
         let programmeOnly = try await run(Self.programmeLate, segmented: true)
         // The open segment of each run is finalized only by the keyframe after it, so two
         // finalized ad segments are the most an open source can show.
         let target = programmeOnly.segments + 2
-        let live = try await run(Self.programmeLate + Self.adOnProgrammeAudioPID, segmented: true,
+        let live = try await run(Self.programmeLate + Self.adOnProgrammeAudioPID, segmented: segmented,
                                  untilSegments: target)
         #expect(!live.neededEndOfInput, "the segments only came once the source ended")
         #expect(live.exit == nil, "the pump stays on the open source, got \(live.exit ?? "nil")")

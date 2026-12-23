@@ -1398,6 +1398,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         lastVideoSourceDts = Int64.min
         lastAudioSourceDts = Int64.min
         liveReplayGuard.reset()
+        axisReplayCheck = LiveAxisReplayCheck()
         freeMergeLookaheads()
         packetCounterLock.lock()
         _lastPregateDroppedKeyframePts = Int64.min
@@ -1653,18 +1654,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
         return newDts % Self.mpegTSWrapTicks <= windowTicks ? .axisReset : nil
     }
 
-    /// Replay-from-start check. The rewind additionally requires a recent unplanned reconnect: on
-    /// that shape the discriminator against an ordinary programme boundary is that we had just
-    /// rebuilt the connection. The axis reset carries its own discriminator and must NOT require
-    /// one, because the origin renumbers on the connection it already holds (field trace: `gen=1->1`,
-    /// `reconnects=0`); a programme boundary inside one transport stream keeps its PCR axis running,
-    /// and a genuine 33-bit wrap after ~26.5 h is a continuous correction, not a jump over the
-    /// discontinuity threshold.
+    /// A rewind after a reconnect can still trigger immediate recovery. For a
+    /// wrap-corrected reset on an open TS, require matching video before reopening.
+    private var axisReplayCheck = LiveAxisReplayCheck()
+
     private func isSourceReplay(newDts: Int64,
                                 jumpTicks: Int64,
                                 firstSeenDts: Int64,
                                 tbSeconds: Double,
-                                stream: String) -> Bool {
+                                stream: LivePacketReplayGuard.Stream) -> Bool {
         guard let shape = Self.sourceRestartShape(newDts: newDts,
                                                   jumpTicks: jumpTicks,
                                                   firstSeenDts: firstSeenDts,
@@ -1685,14 +1683,20 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 category: .session
             )
         case .axisReset:
+            // Either track may cross first. Snapshot once before the first rebase
+            // clears the shared history. The second track must not restart the check.
+            let pairedAt = stream == .video ? lastIndependentAudioRebase?.at : pendingAudioInheritSeamOut?.at
+            if pairedAt.map({ Date().timeIntervalSince($0) < Self.rebasePairingWindowSeconds }) != true {
+                axisReplayCheck.begin(history: liveReplayGuard.videoHistory())
+            }
             EngineLog.emit(
                 "[HLSSegmentProducer] live source AXIS RESET detected on \(stream): "
                 + "srcDts=\(newDts) (wrap-corrected raw=\(newDts % Self.mpegTSWrapTicks)) "
                 + "firstSeenDts=\(firstSeenDts) jumpTicks=+\(jumpTicks); "
-                + "source renumbered its 33-bit clock from zero and is re-sending content already "
-                + "played, exiting pump for host retune",
+                + "rebasing timeline and checking for repeated pictures",
                 category: .session
             )
+            return false
         }
         return true
     }
@@ -4273,7 +4277,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                           jumpTicks: jumpTicks,
                                           firstSeenDts: firstSeenVideoSourceDts,
                                           tbSeconds: sourceVideoTbSeconds,
-                                          stream: "video") {
+                                          stream: .video) {
                             exitReason = .sourceReplay
                             break readLoop
                         }
@@ -4340,6 +4344,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         onLiveTimelineRebase?(newShift, seamOutputSeconds)
                     }
                 }
+                if let replaySample, axisReplayCheck.confirmsReplay(replaySample.signature) {
+                    EngineLog.emit(
+                        "[HLSSegmentProducer] live source repeated video after clock reset, exiting pump for host retune",
+                        category: .session
+                    )
+                    exitReason = .sourceReplay
+                    break readLoop
+                }
                 if rebasesTimelineOnDiscontinuity, isAudioPkt, lastAudioSourceDts != Int64.min,
                    audioShiftPts != Int64.min, packet.pointee.dts != Int64.min,
                    let audio = audioConfig {
@@ -4357,7 +4369,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                                           firstSeenDts: firstSeenAudioSourceDts,
                                           tbSeconds: tb.den > 0
                                               ? Double(tb.num) / Double(tb.den) : 0,
-                                          stream: "audio") {
+                                          stream: .audio) {
                             exitReason = .sourceReplay
                             break readLoop
                         }

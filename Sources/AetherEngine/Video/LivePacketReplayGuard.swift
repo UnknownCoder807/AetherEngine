@@ -111,6 +111,11 @@ struct LivePacketReplayGuard {
 
     var isDroppingReplay: Bool { overlap != nil }
     var isHoldingDamagedBoundary: Bool { damagedBoundary != nil }
+    /// A remux can renumber the same pictures. Only snapshot digests at a clock seam.
+    func videoHistory() -> [SHA256.Digest] {
+        entries[firstEntry...].compactMap { $0.signature.stream == .video ? $0.signature.digest : nil }
+    }
+
     var historyEntryCount: Int { entries.count - firstEntry }
 
     /// Untimed corrupt packets provide no proof. A completed scan containing one must
