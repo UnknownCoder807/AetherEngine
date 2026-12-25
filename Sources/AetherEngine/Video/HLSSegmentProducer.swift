@@ -694,6 +694,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var audioFollowCandidate: (index: Int32, packets: Int)?
     private var audioFollowPreviouslyBound: Set<Int32> = []
     private var audioFollowRefusalLogged: Set<Int32> = []
+    /// Packets of each other audio stream that arrived while the bound one was still playing.
+    private var audioPacketsBesideBound: [Int32: Int] = [:]
     /// The stream index this producer was configured with. A reopen compares this, not the
     /// followed index, since the followed one numbers a stream of the demuxer that was closed.
     private var configuredAudioSourceStreamIndex: Int32?
@@ -1847,6 +1849,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
             var keep: Set<Int32> = [videoStreamIndex]
             if let audio = audio {
                 keep.insert(audio.sourceStreamIndex)
+                if isLive {
+                    // The other audio tracks stay readable on a live source, so the audio can move
+                    // to one of them when the bound one leaves the source (a 24/7 channel that sends
+                    // its audio twice and drops one copy at an episode change went silent for good).
+                    keep.formUnion(demuxer.audioTrackInfos().map { Int32($0.id) })
+                }
             }
             if closedCaptionStreamIndex >= 0 { keep.insert(closedCaptionStreamIndex) }   // #77
             keep.formUnion(subtitleTapStreamIndices)   // Sodalite#32
@@ -2130,6 +2138,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// before the producer follows it without a seam. Long enough that a bursty interleave on a
     /// source with two live audio streams never reads as a hand-over.
     static let audioFollowSilenceSeconds = 1.0
+    /// The same for a stream that has played beside the bound one, which may be another language,
+    /// and the packets beside it that make it one (about a second of AAC).
+    static let audioFollowBesideSilenceSeconds = 3.0
+    static let audioFollowBesidePackets = 48
     /// Packets a never-bound stream must deliver after a video seam, with the bound one silent,
     /// before the producer follows it (8 AAC frames are 0.17 s at 48 kHz).
     static let audioFollowSeamPackets = 8
@@ -2189,6 +2201,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         audioFollowCandidate = (index: candidate, packets: packets)
         let silentSeconds = Double(audioFollowVideoTicksSinceBound) * sourceVideoTbSeconds
         let returning = audioFollowPreviouslyBound.contains(candidate)
+        // A stream that has played beside the bound one may be another language, and the two do not
+        // cross a seam at the same packet. It takes over only once the bound one is really gone.
+        if !audioFollowSeamSinceBound, silentSeconds < Self.audioFollowSilenceSeconds {
+            audioPacketsBesideBound[candidate, default: 0] += 1
+        }
+        if Self.audioFollowWaitsForLongSilence(packetsBesideBound: audioPacketsBesideBound[candidate, default: 0],
+                                               boundSilentSeconds: silentSeconds) { return }
         let seam = audioFollowSeamSinceBound
         guard Self.audioFollowDecision(candidatePackets: packets,
                                        candidateWasBoundBefore: returning,
@@ -2205,6 +2224,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
         lastGenuineAudioSourceDts = Int64.min
         audioPacketsSinceGenuineDts = 0
         audioFollowCandidate = nil
+        audioPacketsBesideBound.removeAll()
+    }
+
+    /// Whether a candidate that has played beside the bound stream must still wait: it takes over
+    /// only after the longer silence, seam or not.
+    static func audioFollowWaitsForLongSilence(packetsBesideBound: Int, boundSilentSeconds: Double) -> Bool {
+        packetsBesideBound >= audioFollowBesidePackets && boundSilentSeconds < audioFollowBesideSilenceSeconds
     }
 
     /// A video track rebuilt from in-band parameter sets: the codec, its picture size and its

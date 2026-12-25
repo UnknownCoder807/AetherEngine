@@ -2568,6 +2568,26 @@ extension AetherEngine {
             guard let self, let host, self.softwareHost === host else { return }
             self.publishLiveWindow(edgeSessionTime: edge)
         }
+        // The played audio track left the source and a stored one went on: play that one, in place.
+        // Never by a rebuild, which reopens the source for a switch nobody asked for.
+        host.onLiveAudioHandOver = { [weak self, weak host] index in
+            Task { @MainActor in
+                guard let self, let host, self.softwareHost === host,
+                      self.audioSelectionTask == nil else { return }
+                guard host.canSwitchLiveAudioInPlace(to: index) else {
+                    EngineLog.emit(
+                        "[AetherEngine] live audio: the played track stopped arriving and stream \(index) "
+                        + "goes on, but this session cannot switch to it in place",
+                        category: .engine)
+                    return
+                }
+                EngineLog.emit(
+                    "[AetherEngine] live audio: the played track stopped arriving for "
+                    + "\(Int(LiveAudioHandOver.silenceSeconds)) s while stream \(index) goes on; switching to it in place",
+                    category: .engine)
+                self.selectAudioTrack(index: Int(index))
+            }
+        }
         self.softwareHost = host
         noteVideoPresentationToHost()
         startSoftwareNowPlaying()

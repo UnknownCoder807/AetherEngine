@@ -13,7 +13,8 @@ import Foundation
 /// splice that moves both streams keeps them in sync to the tick; a stream whose timestamps jump on their
 /// own keeps its own continuity.
 struct LiveTimelineFold: Sendable {
-    enum Stream: Sendable { case video, audio }
+    /// `alternate` is an audio track the live reader only stores (AE#1100), by stream index.
+    enum Stream: Hashable, Sendable { case video, audio, alternate(Int32) }
 
     struct Seam: Equatable, Sendable {
         let stream: Stream
@@ -41,13 +42,18 @@ struct LiveTimelineFold: Sendable {
 
     private var video = Track()
     private var audio = Track()
+    /// Stored-only audio tracks. Each finds its own seams: a second copy of the audio can reach an
+    /// episode's clock restart before the played one, and on the played one's offset its packets
+    /// went into the DVR ring a whole restart ahead, which evicted everything else (report of
+    /// 24 Dec 2026: a 26 h jump, the ring thrown out 11 times, two freezes and a reopen).
+    private var alternates: [Int32: Track] = [:]
 
     /// Seams logged per session. A chunked archive seams every minute or two and each seam now logs
     /// once per stream, so the cap keeps a pathological source from flooding the log.
     static let loggedSeamCap = 40
 
     static func logLine(_ seam: Seam, number: Int, route: String) -> String {
-        "[SWHost] PTS discontinuity #\(number) (\(route), \(seam.stream == .video ? "video" : "audio")): "
+        "[SWHost] PTS discontinuity #\(number) (\(route), \(name(of: seam.stream))): "
             + "prevPts=\(String(format: "%.2f", seam.previousSeconds))s "
             + "rawPts=\(String(format: "%.2f", seam.rawSeconds))s "
             + "delta=\(String(format: "%.2f", seam.deltaSeconds))s -> "
@@ -58,14 +64,71 @@ struct LiveTimelineFold: Sendable {
             + (number == loggedSeamCap ? " [further seams unlogged]" : "")
     }
 
+    private static func name(of stream: Stream) -> String {
+        switch stream {
+        case .video: return "video"
+        case .audio: return "audio"
+        case .alternate(let index): return "stored audio \(index)"
+        }
+    }
+
     func offsetSeconds(for stream: Stream) -> Double {
-        stream == .video ? video.offset : audio.offset
+        switch stream {
+        case .video: return video.offset
+        case .audio: return audio.offset
+        case .alternate(let index): return alternates[index]?.offset ?? audio.offset
+        }
+    }
+
+    /// A stored track shares the programme clock with the played ones, so it takes their offset
+    /// when its own estimate lands within one seam threshold of it: the played audio's first (the
+    /// offset every stored track used before), then the video's, then another stored track's.
+    private func sharedOffset(near estimate: Double, excluding index: Int32) -> Double? {
+        for main in [audio, video] where main.previousRaw.isFinite
+            && abs(estimate - main.offset) < Self.thresholdSeconds {
+            return main.offset
+        }
+        return alternates.first {
+            $0.key != index && abs(estimate - $0.value.offset) < Self.adoptToleranceSeconds
+        }?.value.offset
+    }
+
+    private mutating func observeAlternate(_ index: Int32, rawSeconds: Double) -> Seam? {
+        var track = alternates[index] ?? Track()
+        defer {
+            track.previousRaw = rawSeconds
+            alternates[index] = track
+        }
+        guard !track.previousRaw.isNaN else {
+            track.offset = audio.previousRaw.isFinite ? audio.offset : video.offset
+            return nil
+        }
+        let delta = rawSeconds - track.previousRaw
+        guard abs(delta) >= Self.thresholdSeconds else {
+            if delta > 0 { track.interval = delta }
+            return nil
+        }
+        let estimate = track.offset + (rawSeconds - (track.previousRaw + track.interval))
+        let shared = sharedOffset(near: estimate, excluding: index)
+        track.offset = shared ?? estimate
+        return Seam(stream: .alternate(index), previousSeconds: track.previousRaw, rawSeconds: rawSeconds,
+                    offsetSeconds: track.offset, adopted: shared != nil, restartMismatchSeconds: nil)
+    }
+
+    /// A played stream has just settled on `offset`: stored tracks that crossed the same seam first,
+    /// on their own estimate, move onto it, so a switch to one of them stays in sync.
+    private mutating func alignAlternates(to offset: Double) {
+        for (index, track) in alternates where track.offset != offset
+            && abs(track.offset - offset) < Self.thresholdSeconds {
+            alternates[index]?.offset = offset
+        }
     }
 
     /// Feeds one packet's raw presentation time (seconds) and returns the seam it opened, if any.
     @discardableResult
     mutating func observe(_ stream: Stream, rawSeconds: Double) -> Seam? {
         guard rawSeconds.isFinite else { return nil }
+        if case .alternate(let index) = stream { return observeAlternate(index, rawSeconds: rawSeconds) }
         var track = stream == .video ? video : audio
         let other = stream == .video ? audio : video
         defer {
@@ -101,6 +164,7 @@ struct LiveTimelineFold: Sendable {
         let adopted = other.previousRaw.isFinite && (abs(gap) < Self.adoptToleranceSeconds || canAdvance)
         pendingRestart = backward && !paired && !adopted ? (stream, rawSeconds) : nil
         track.offset = adopted ? other.offset : estimate
+        alignAlternates(to: track.offset)
         return Seam(stream: stream, previousSeconds: track.previousRaw, rawSeconds: rawSeconds,
                     offsetSeconds: track.offset, adopted: adopted,
                     restartMismatchSeconds: paired && !adopted ? abs(gap) : nil)

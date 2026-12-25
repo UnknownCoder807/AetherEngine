@@ -311,6 +311,9 @@ final class SoftwarePlaybackHost {
     /// with the session zero it resolved. Hooked by `AetherEngine` to republish `mediaChapters` from the
     /// clock's real zero.
     nonisolated(unsafe) var onClockSessionZero: (@Sendable (Double) -> Void)?
+    /// The played live audio track stopped arriving while this stored one kept arriving
+    /// (`LiveAudioHandOver`). Called on the reader's thread.
+    nonisolated(unsafe) var onLiveAudioHandOver: (@Sendable (Int32) -> Void)?
 
     /// #800: every hold of the clock by the preroll and its end, forwarded from `AudioOutput`, off-main.
     nonisolated(unsafe) var onClockHoldTransition: (@Sendable (AudioOutput.PrerollTransition) -> Void)?
@@ -3569,6 +3572,9 @@ final class SoftwarePlaybackHost {
                 },
                 reference: aIdx)
             let audioSelection = LiveAudioSelection(streamIndex: aIdx, decoder: aDec, timeBaseSeconds: aTbSec)
+            let audioLanguages = Dictionary(
+                dem.audioTrackInfos().compactMap { info in info.language.map { (Int32(info.id), $0) } },
+                uniquingKeysWith: { first, _ in first })
             liveAudioSelection = audioSelection
             liveAlternateAudioStreams = alternateAudio
             liveReferenceAudioStreamIndex = aIdx
@@ -3632,6 +3638,9 @@ final class SoftwarePlaybackHost {
                     videoTimeBaseSeconds: vTbSec,
                     audioTimeBaseSeconds: aTbSec,
                     alternateAudioStreams: alternateAudio,
+                    audioLanguages: audioLanguages,
+                    playingAudioStream: { audioSelection.snapshot.streamIndex },
+                    onAudioHandOver: { [weak self] index in self?.onLiveAudioHandOver?(index) },
                     noteEdge: noteEdge,
                     readerMayAdvance: { [weak self] in
                         guard let self else { return false }
@@ -3764,6 +3773,9 @@ final class SoftwarePlaybackHost {
         videoTimeBaseSeconds: Double,
         audioTimeBaseSeconds: Double,
         alternateAudioStreams: [Int32: Double] = [:],
+        audioLanguages: [Int32: String] = [:],
+        playingAudioStream: @Sendable () -> Int32 = { -1 },
+        onAudioHandOver: @Sendable (Int32) -> Void = { _ in },
         noteEdge: @Sendable (Double) -> Void,
         readerMayAdvance: @Sendable () -> Bool = { true },
         stopRequested: @Sendable () -> Bool,
@@ -3777,6 +3789,7 @@ final class SoftwarePlaybackHost {
         playedMedia: PlayedMediaLedger? = nil
     ) {
         var timelineFold = LiveTimelineFold()
+        var audioHandOver = LiveAudioHandOver(languages: audioLanguages)
         var loggedSeamCount = 0
         var lastSeenExtradata: Data? = nil
         let replayReader = LiveReplayPacketReader(videoIndex: videoStreamIndex, audioIndex: audioStreamIndex,
@@ -3865,13 +3878,15 @@ final class SoftwarePlaybackHost {
                 packet.pointee.pts = packet.pointee.dts
             }
 
-            // Live PTS-discontinuity, per stream (AE#1053): same fold as the combined loop. The other
-            // audio tracks share the programme clock, so they take the fold of the track it watches.
-            let foldStream: LiveTimelineFold.Stream =
-                streamIdx == audioStreamIndex || alternateAudioTb != nil ? .audio : .video
-            if streamIdx == videoStreamIndex || streamIdx == audioStreamIndex,
+            // Live PTS-discontinuity, per stream (AE#1053): same fold as the combined loop. A stored
+            // audio track finds its own seams too: it can reach a clock restart before the played
+            // one, and on that one's offset its packets went into the ring a whole restart ahead.
+            let foldStream: LiveTimelineFold.Stream = alternateAudioTb != nil
+                ? .alternate(streamIdx) : (streamIdx == audioStreamIndex ? .audio : .video)
+            if streamIdx == videoStreamIndex || streamIdx == audioStreamIndex || alternateAudioTb != nil,
                packet.pointee.pts != Int64.min {
-                let tbSec = foldStream == .video ? videoTimeBaseSeconds : audioTimeBaseSeconds
+                let tbSec = foldStream == .video
+                    ? videoTimeBaseSeconds : (alternateAudioTb ?? audioTimeBaseSeconds)
                 if tbSec > 0, let seam = timelineFold.observe(foldStream, rawSeconds: Double(packet.pointee.pts) * tbSec),
                    loggedSeamCount < LiveTimelineFold.loggedSeamCap {
                     loggedSeamCount += 1
@@ -3899,8 +3914,12 @@ final class SoftwarePlaybackHost {
                 // reader started on.
                 let rawPts = packet.pointee.pts
                 if rawPts != Int64.min, let data = packet.pointee.data, packet.pointee.size > 0 {
+                    if let next = audioHandOver.observe(stream: streamIdx, seconds: Double(rawPts) * tbSec,
+                                                        playing: playingAudioStream()) {
+                        onAudioHandOver(next)
+                    }
                     try? ring.append(pts: Double(rawPts) * tbSec, isKeyframe: false, isVideo: false,
-                                     streamIndex: streamIdx,
+                                     streamIndex: streamIdx, advancesEdge: false,
                                      bytes: UnsafeRawBufferPointer(start: data, count: Int(packet.pointee.size)))
                     condition.lock()
                     condition.broadcast()
@@ -3912,6 +3931,12 @@ final class SoftwarePlaybackHost {
                 if rawPts != Int64.min, tbSec > 0 {
                     let ptsSec = Double(rawPts) * tbSec
                     noteEdge(ptsSec)
+                    // After a switch the track the reader started on is a stored one like the others.
+                    if isAudio, !alternateAudioStreams.isEmpty,
+                       let next = audioHandOver.observe(stream: streamIdx, seconds: ptsSec,
+                                                        playing: playingAudioStream()) {
+                        onAudioHandOver(next)
+                    }
                     playedMedia?.record(isVideo ? .video : .audio, pts: ptsSec, bytes: Int(packet.pointee.size))
                     if let data = packet.pointee.data, packet.pointee.size > 0 {
                         let isKey = isVideo && (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0

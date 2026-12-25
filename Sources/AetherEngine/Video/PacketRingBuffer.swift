@@ -193,16 +193,20 @@ final class PacketRingBuffer: @unchecked Sendable {
 
     // MARK: - Writer
 
-    func append(pts: Double, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1, bytes: Data) throws {
+    func append(pts: Double, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1,
+                advancesEdge: Bool = true, bytes: Data) throws {
         try bytes.withUnsafeBytes { raw in
-            try append(pts: pts, isKeyframe: isKeyframe, isVideo: isVideo, streamIndex: streamIndex, bytes: raw)
+            try append(pts: pts, isKeyframe: isKeyframe, isVideo: isVideo, streamIndex: streamIndex,
+                       advancesEdge: advancesEdge, bytes: raw)
         }
     }
 
     /// Takes the packet's memory as is, so the host appends straight from the `AVPacket` without an
-    /// intermediate copy.
+    /// intermediate copy. `advancesEdge` is false for a track that is only stored: the window is
+    /// measured from the played streams, so one timestamp far ahead on a stored track cannot evict
+    /// everything else as too old.
     func append(pts: Double, isKeyframe: Bool, isVideo: Bool, streamIndex: Int32 = -1,
-                bytes: UnsafeRawBufferPointer) throws {
+                advancesEdge: Bool = true, bytes: UnsafeRawBufferPointer) throws {
         guard bytes.count <= Int(UInt32.max / 2) else { throw Failure.packetTooLarge }
         writeLock.lock()
         defer { writeLock.unlock() }
@@ -271,7 +275,7 @@ final class PacketRingBuffer: @unchecked Sendable {
         entries.append(entry)
         residentBytes += bytes.count
         awaitingKeyframe = false
-        if pts > edge { edge = pts }
+        if advancesEdge, pts > edge { edge = pts }
         if let last = chunks.indices.last, chunks[last].id == placement.chunk {
             retainedDiskBytes += tailOffset - chunks[last].bytes
             chunks[last].bytes = tailOffset
