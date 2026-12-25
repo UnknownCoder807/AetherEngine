@@ -28,6 +28,9 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     case pcmBed(SpatialSpeakerLayout)
     /// The rendered bed as binaural stereo PCM for headphones (`AudioShaping.binaural`).
     case binauralBed(SpatialSpeakerLayout)
+    /// AC-3, E-AC-3 or DTS wrapped into IEC 61937 bursts for the receiver to decode
+    /// (`SoftwareBitstreamPassthrough`), played as stereo PCM at `sampleRate`.
+    case bitstream(sampleRate: Int)
 
     /// The route for a track. `confirmedJOC` is whether the first E-AC-3 packets carry the JOC flag
     /// (a container does not declare it reliably, so the host reads it off the stream). `shapesBed` is
@@ -47,7 +50,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         shapesBed: Bool = false,
         osSupportsAPAC: Bool = ObjectAudioRendering.isAvailable,
         decodesJOC: Bool = SoftwareAtmosRoute.decodesJOCOnThisPlatform,
-        routeFormat: @autoclosure () -> SpatialBedFormat = SpatialBedFormat.forCurrentRoute()
+        routeFormat: SpatialBedFormat
     ) -> SoftwareAtmosRoute {
         guard let layout = rendering.layout, !isLive else { return .pcm }
         if codecID == AV_CODEC_ID_EAC3 {
@@ -58,7 +61,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
             // A PCM bed only: over AirPlay the TrueHD route sends APAC, and a decoded JOC bed there is
             // unmeasured, so that route keeps the compressed stream it had. A shaping that runs on the bed
             // (AE#923) needs the decoded bed on every platform: the compressed hand-off has no PCM to shape.
-            if decodesJOC || shapesBed, rendering.bedFormat(routeFormat: routeFormat()) == .lpcm {
+            if decodesJOC || shapesBed, rendering.bedFormat(routeFormat: routeFormat) == .lpcm {
                 return .decodedEAC3JOC(layout)
             }
             return .compressedEAC3JOC
@@ -67,7 +70,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
               let bed = HLSVideoEngine.spatialRenderingLayout(
                 rendering: .apac(layout), codecID: codecID, profile: profile, sampleRate: sampleRate)
         else { return .pcm }
-        return rendering.bedFormat(routeFormat: routeFormat()) == .lpcm ? .pcmBed(bed) : .apac(bed)
+        return rendering.bedFormat(routeFormat: routeFormat) == .lpcm ? .pcmBed(bed) : .apac(bed)
     }
 
     /// Why `route` kept a TrueHD or DTS track on the PCM decode although object rendering was asked
@@ -114,7 +117,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     var audioDelivery: AudioDelivery {
         switch self {
         case .pcm: return .decoded
-        case .compressedEAC3JOC: return .streamCopy
+        case .compressedEAC3JOC, .bitstream: return .streamCopy
         case .apac, .pcmBed, .binauralBed, .decodedEAC3JOC: return .bridged
         }
     }
@@ -123,7 +126,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     var needsAtmosDecoder: Bool {
         switch self {
         case .compressedEAC3JOC, .decodedEAC3JOC: return true
-        case .pcm, .apac, .pcmBed, .binauralBed: return false
+        case .pcm, .apac, .pcmBed, .binauralBed, .bitstream: return false
         }
     }
 
@@ -132,7 +135,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
     /// stereo or 7.1 PCM, heights folded away. Not a binaural bed, which is stereo on purpose.
     var takesAtmosOutputActivator: Bool {
         switch self {
-        case .pcm, .binauralBed: return false
+        case .pcm, .binauralBed, .bitstream: return false
         case .compressedEAC3JOC, .decodedEAC3JOC, .apac, .pcmBed: return true
         }
     }
@@ -151,7 +154,7 @@ enum SoftwareAtmosRoute: Equatable, Sendable {
         switch self {
         case .pcm, .binauralBed: return true
         case .decodedEAC3JOC, .apac, .pcmBed: return shaping.shapesBedInPlace
-        case .compressedEAC3JOC: return false
+        case .compressedEAC3JOC, .bitstream: return false
         }
     }
 

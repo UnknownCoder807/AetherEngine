@@ -148,22 +148,34 @@ final class HLSSegmentProducer: @unchecked Sendable {
     private var mergeMainLookahead: UnsafeMutablePointer<AVPacket>?
     private var mergeSideLookahead: UnsafeMutablePointer<AVPacket>?
 
-    /// Synthesized program-clock timestamps for packed-audio HLS (raw ADTS AAC rendition).
-    /// FFmpeg's "aac" demuxer ignores Apple's ID3 PRIV anchor; synthesizing from the PRIV
+    /// Synthesized program-clock timestamps for packed-audio HLS (raw ADTS AAC, AC-3 or E-AC-3 rendition).
+    /// FFmpeg's raw demuxers ignore Apple's ID3 PRIV anchor; synthesizing from the PRIV
     /// value puts side-audio on the same 90 kHz clock as the video.
     struct PackedAudioSynthClock {
-        private(set) var nextPts: Int64
-        /// Fallback advance (1024 samples in stream TB) when demuxer duration is zero.
+        let startPts: Int64
+        /// Fallback advance (one codec frame in stream TB) when demuxer duration is zero.
         let fallbackDurationPts: Int64
+        /// One tick of `elapsed`. Counting samples keeps 44.1 kHz AC-3 in step: its frame is 3134.69
+        /// ticks of 1/90000, FFmpeg states 3134, and summing that loses 0.8 s an hour.
+        private let unit: AVRational
+        private let timeBase: AVRational
+        private var elapsed: Int64 = 0
 
-        init(startPts: Int64, fallbackDurationPts: Int64) {
-            self.nextPts = startPts
+        var nextPts: Int64 { startPts + av_rescale_q(elapsed, unit, timeBase) }
+
+        /// Without a sample rate the durations are summed as stated.
+        init(startPts: Int64, fallbackDurationPts: Int64,
+             timeBase: AVRational = AVRational(num: 1, den: 90000), sampleRate: Int32 = 0) {
+            self.startPts = startPts
             self.fallbackDurationPts = max(1, fallbackDurationPts)
+            self.timeBase = timeBase
+            self.unit = sampleRate > 0 ? AVRational(num: 1, den: sampleRate) : timeBase
         }
 
         mutating func stamp(packetDuration: Int64) -> Int64 {
             let pts = nextPts
-            nextPts += packetDuration > 0 ? packetDuration : fallbackDurationPts
+            let duration = packetDuration > 0 ? packetDuration : fallbackDurationPts
+            elapsed += max(1, av_rescale_q(duration, timeBase, unit))
             return pts
         }
     }
@@ -239,6 +251,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Fires synchronously on the pump thread per finalized live segment (index, duration, startSeconds, discontinuous).
     var onLiveSegmentFinalized: (@Sendable (Int, Double, Double, Bool) -> Void)?
+    /// `liveSourceStarvationTimeoutSeconds` for this producer. Only a test changes it, through
+    /// `HLSVideoEngine.liveStallClocksLiftedForTesting`; set before the pump starts.
+    var sourceStarvationTimeoutSeconds = HLSSegmentProducer.liveSourceStarvationTimeoutSeconds
     /// AE#684: the sound a finalized live segment carries (index, first and last audio packet on the
     /// output axis, seconds). Fired just before `onLiveSegmentFinalized` for the same index.
     var onLiveSegmentSound: (@Sendable (Int, Double, Double) -> Void)?
@@ -585,6 +600,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// with every packet that becomes pending; nil while no metadata observer is installed.
     private var pendingVideoMetadata: VideoPacketMetadata?
     private var pendingAudioPkt: UnsafeMutablePointer<AVPacket>?
+    /// AE#1319: VOD audio that is ahead of the picture in file order, waiting for the keyframe of its
+    /// segment (`heldAudioWaits`). In read order, owned until muxed or freed at the pump's exit.
+    private var heldAudio: [UnsafeMutablePointer<AVPacket>] = []
+    /// The furthest video read, on the axis of `vodCutter.boundaries`, Int64.min before the first.
+    private var videoPlanHead: Int64 = Int64.min
+    /// The furthest audio in `heldAudio`, same axis.
+    private var heldAudioHead: Int64 = Int64.min
 
     /// Live segment index captured when pending packet was examined; the live cutter advances at keyframes.
     private var pendingVideoSegIndex: Int = 0
@@ -855,13 +877,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
         videoPtsAdvanceSeconds: Double,
         consecutiveHolds: Int,
         servingOutageRunway: Bool = false,
-        hasEverProduced: Bool = true
+        hasEverProduced: Bool = true,
+        starvationTimeoutSeconds: TimeInterval = liveSourceStarvationTimeoutSeconds
     ) -> NoCutStallAction {
         let isWedge = hasEverProduced && readRate >= liveWedgeProgressRateThreshold
         guard hasEverProduced else {
-            return stalledFor > liveSourceStarvationTimeoutSeconds ? .exitForRetune : .keepReading
+            return stalledFor > starvationTimeoutSeconds ? .exitForRetune : .keepReading
         }
-        let timeout = isWedge ? liveSegmentStallTimeoutSeconds : liveSourceStarvationTimeoutSeconds
+        let timeout = isWedge ? liveSegmentStallTimeoutSeconds : starvationTimeoutSeconds
         guard stalledFor > timeout else { return .keepReading }
         if isWedge,
            videoPtsAdvanceSeconds >= liveSlowDeliveryPtsAdvanceSeconds,
@@ -1387,6 +1410,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         freeUnreplayedPregateAudio()
         audioCadence = nil
         audioCadenceChecked = false
+        audioCadenceSilenceEncodable = nil
         pregateAudioReplaySorted = false
         pregateAudioOverflowLogged = false
         pregateVideoDropCount = 0
@@ -1731,6 +1755,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         foldsSequentialTimeline: Bool = false,
         packedSideAudioStartPts: Int64? = nil,
         packedSideAudioFallbackDurationPts: Int64 = 0,
+        packedSideAudioSampleRate: Int32 = 0,
         bufferAheadSegments: Int = 10,
         prefetchDiskBudgetBytes: Int = 0,
         audioMoovPrimeFrame: [UInt8]? = nil,
@@ -1756,7 +1781,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
         if let startPts = packedSideAudioStartPts {
             self.packedSideAudioClock = PackedAudioSynthClock(
                 startPts: startPts,
-                fallbackDurationPts: packedSideAudioFallbackDurationPts
+                fallbackDurationPts: packedSideAudioFallbackDurationPts,
+                timeBase: audio?.sourceTimeBase ?? video.timeBase,
+                sampleRate: packedSideAudioSampleRate
             )
         }
         self.videoStreamIndex = videoStreamIndex
@@ -2753,6 +2780,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // outgoing muxer's totals have to be folded before the reference goes.
             self.installMuxer(muxer)
             self.currentMuxerSegmentIndex = initialSegmentIndex
+            self.segmentFrameTimes = nil
             self.noteSegmentInProgress(initialSegmentIndex, muxer: muxer)
             // Every allocation is primed with the last accepted frame, so its sample entry already
             // carries the newest layout.
@@ -2803,7 +2831,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         stagingPath: path,
                         byteCount: bytesWritten,
                         videoReach: takeVideoReach(forSegmentIndex: currentMuxerSegmentIndex),
-                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
+                        lineage: takeLineage(from: muxer))
             // AE#286: per-epoch head. cache.highestStoredIndex is monotonic across restarts and would
             // credit this pump with the previous epoch's production.
             pumpEpochHighestStored = max(pumpEpochHighestStored, currentMuxerSegmentIndex)
@@ -2944,12 +2972,16 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// AE#1109: the lineage of the segment being adopted. The first one this producer adopts opened
     /// its epoch.
-    private func takeLineage(audioLeadIn: Double) -> SegmentLineage? {
+    private func takeLineage(from muxer: MP4SegmentMuxer) -> SegmentLineage? {
         let opensEpoch = !adoptedFirstSegment
         adoptedFirstSegment = true
         let contested = frameGrid?.bandWasContested(segment: currentMuxerSegmentIndex) ?? false
+        let frameTimes = segmentFrameTimes
+        segmentFrameTimes = nil
         return writtenAxis.map {
-            SegmentLineage(axis: $0, opensEpoch: opensEpoch, gridContested: contested, audioLeadInSeconds: audioLeadIn)
+            SegmentLineage(axis: $0, opensEpoch: opensEpoch, gridContested: contested,
+                           heldStartOffsetSeconds: muxer.lastCutHeldStartOffsetSeconds,
+                           openingVideoSeconds: muxer.lastCutOpeningVideoSeconds, frameTimes: frameTimes)
         }
     }
 
@@ -3161,7 +3193,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             cache.adopt(index: idx, stagingPath: result.path,
                         byteCount: result.bytesWritten,
                         videoReach: takeVideoReach(forSegmentIndex: idx),
-                        lineage: takeLineage(audioLeadIn: muxer.lastCutAudioLeadInSeconds))
+                        lineage: takeLineage(from: muxer))
             if isLive {
                 reportLiveSegmentFinalized(index: idx, nextIndex: nil)
             } else if onSequentialSegmentFinalized != nil {
@@ -3215,6 +3247,28 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// seek is a linear scan (6.5 s on a 2 MB/s origin), and the load does not need to wait for it
     /// while its first segments are already on disk.
     var positionBeforeFirstRead: (@Sendable () -> Void)?
+
+    /// AE#1319: keep each segment's frame times with its bytes. Set before `start()`, on a session that
+    /// can park, whether or not an observer is installed: the one that reads them may only be installed
+    /// for the session that adopts.
+    var keepsSegmentFrameTimes = false
+    /// The frame times of the segment being written, while `keepsSegmentFrameTimes`. Pump thread only.
+    private var segmentFrameTimes: SegmentFrameTimes?
+
+    /// AE#1319: set before `start()` on every producer of a session that adopted parked segments. No
+    /// producer of it muxes their frames, so each reports the times kept with the resident segments
+    /// before its first read. Every one and not only the first, because a restart's higher epoch retires
+    /// what the one before it reported.
+    var reportsResidentFrameTimes = false
+
+    private func reportResidentFrameTimes() {
+        for (index, times) in cache.residentFrameTimes() {
+            if checkShouldStop() { return }
+            // Resolved per segment, so a teardown that detaches the observer ends the replay.
+            guard let observer = nativeVideoFrameTimeObserverProvider?() else { return }
+            times.report(segmentIndex: index, epoch: epoch, to: observer)
+        }
+    }
 
     func start() {
         assert(!isLive || onLiveSegmentFinalized != nil,
@@ -3859,7 +3913,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Arm the watchdog and the timer that reads it. Live only: a sequential source finalizes on
     /// its own plan and has no live edge to fall behind.
     private func startNoCutWatchdog() {
-        let watchdog = NoCutStallWatchdog(videoTimeBaseSeconds: sourceVideoTbSeconds)
+        let watchdog = NoCutStallWatchdog(videoTimeBaseSeconds: sourceVideoTbSeconds,
+                                          starvationTimeoutSeconds: sourceStarvationTimeoutSeconds)
         // AE#446 round 8: the window used to begin at the first cut, which is stamped when the video
         // gate opens. A source that stops before it delivers one video packet therefore had no
         // deadline at all: nothing to time out, nothing logged, the host never told. Arm the window
@@ -3972,6 +4027,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             bumpRestartCount()
         }
         rpuGapFiller?.reset()
+        if reportsResidentFrameTimes { reportResidentFrameTimes() }
         if let position = positionBeforeFirstRead {
             positionBeforeFirstRead = nil
             if !checkShouldStop() { position() }
@@ -5167,6 +5223,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         : vodCutter.index(pts: planBoundaryAxis.timestamp(dts: packet.pointee.dts,
                                                                           pts: packet.pointee.pts),
                                           isKeyframe: isVideoKeyframe)
+                    if !isLive {
+                        videoPlanHead = max(videoPlanHead, planBoundaryAxis.timestamp(
+                            dts: packet.pointee.dts, pts: packet.pointee.pts))
+                    }
                     let nowNanos = DispatchTime.now().uptimeNanoseconds
                     if thisVideoSeg != pumpQoSLastSeg || nowNanos >= pumpQoSNextCheckNanos {
                         pumpQoSLastSeg = thisVideoSeg
@@ -5262,48 +5322,25 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     pendingVideoMetadata = sourceMetadata
                     pendingVideoSegIndex = thisVideoSeg   // live: liveVideoSegmentIndex; VOD: keyframe-gated cutter
                     pktPtr = nil  // ownership transferred to pendingVideoPkt
+                    // After the look-behind write above, so the previous segment has all its pictures.
+                    if let audio = audioConfig, !releaseHeldAudio(audio: audio) {
+                        exitReason = .muxerFailed
+                        break readLoop
+                    }
                     continue
                 }
 
                 if let audio = audioConfig, isAudioPkt {
-                    if let bridge = audio.bridge {
-                        let flacPackets: [UnsafeMutablePointer<AVPacket>]
-                        do {
-                            flacPackets = try bridge.feed(packet: packet)
-                        } catch {
-                            EngineLog.emit(
-                                "[HLSSegmentProducer] audio bridge.feed failed at pkt#\(packetsRead): \(error)",
-                                category: .session
-                            )
-                            continue
-                        }
-                        if !writeBridgedAudio(flacPackets, audio: audio) {
-                            exitReason = .muxerFailed
-                            break readLoop
-                        }
-                        if !isLive { noteBridgeFilledGaps(bridge) }
+                    pktPtr = nil  // ownership transferred to heldAudio or the muxer
+                    if !isLive, !audioFollowsVideoCut {
+                        heldAudio.append(packet)
+                        heldAudioHead = max(heldAudioHead, audioPlanTicks(packet, audio: audio))
+                        if releaseHeldAudio(audio: audio) { continue }
+                    } else if muxAudio(packet, audio: audio) {
                         continue
                     }
-                    if audio.stripAacAdts { Self.stripADTSHeader(packet) }
-                    let thisAudioSeg: Int = isLive
-                        ? liveCurrentSegmentIndex
-                        : (audioFollowsVideoCut ? vodCutter.current : 0)
-                    if let prev = pendingAudioPkt {
-                        let prevSeg = streamCopyAudioSegmentIndex(prev, audio: audio)
-                        if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
-                            finalizeAndWriteAudio(prev, nextDts: packet.pointee.dts, audio: audio, muxer: muxer)
-                        } else {
-                            var pkt: UnsafeMutablePointer<AVPacket>? = prev
-                            trackedPacketFree(&pkt)
-                            pendingAudioPkt = nil
-                            exitReason = .muxerFailed
-                            break readLoop
-                        }
-                    }
-                    pendingAudioPkt = packet
-                    if isLive || audioFollowsVideoCut { pendingAudioSegIndex = thisAudioSeg }
-                    pktPtr = nil
-                    continue
+                    exitReason = .muxerFailed
+                    break readLoop
                 }
             }
         } catch is InterruptedSourceReplay {
@@ -5412,6 +5449,17 @@ final class HLSSegmentProducer: @unchecked Sendable {
             }
             pendingVideoPkt = nil
         }
+        // The keyframe this audio waited for never came, so it goes out by its own time.
+        if case .eof = exitReason, let audio = audioConfig {
+            if !releaseHeldAudio(audio: audio, all: true) {
+                // A stop or a wedge ended the park inside this release, so the open segment is not whole.
+                stateLock.lock()
+                exitReason = shouldStop ? .stopRequested
+                    : _backpressureWedgeBroken ? .backpressureWedge : .muxerFailed
+                stateLock.unlock()
+            }
+        }
+        freeHeldAudio()
         if let prev = pendingAudioPkt, let audio = audioConfig {
             let prevSeg = streamCopyAudioSegmentIndex(prev, audio: audio)
             if let muxer = ensureMuxer(forSegmentIndex: prevSeg) {
@@ -5469,6 +5517,110 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // the defer that also stops the watchdog runs only after this returns.
         stopNoCutWatchdog()
         onPumpFinished?(exitReason)
+    }
+
+    /// How far audio may run ahead of the picture and still wait for it. Past this the file has no
+    /// picture left (an audio-only tail) or is interleaved deeper than is worth holding in memory.
+    static let heldAudioMaxLeadSeconds = 4.0
+
+    /// AE#1319: whether audio of `segment` has to wait for the video. It is routed by its own time, so a
+    /// file whose audio runs ahead opened the segment on it, before the video cutter got there. The last
+    /// pictures of the previous GOP then became the new segment's first samples, and AVPlayer, which puts
+    /// a segment's first video sample on the advertised start, showed a run opening there up to half a
+    /// second late against the clock. Waiting ends when the cutter opens the segment, when the video
+    /// passes the boundary without a keyframe (`videoHead`, plan axis), or past the lead limit.
+    static func heldAudioWaits(
+        segment: Int, cutterSegment: Int, boundary: Int64?, videoHead: Int64, leadSeconds: Double
+    ) -> Bool {
+        guard segment > cutterSegment, let boundary, videoHead != Int64.min else { return false }
+        return videoHead < boundary && leadSeconds <= heldAudioMaxLeadSeconds
+    }
+
+    /// A source audio packet's presentation time on the axis of `vodCutter.boundaries`.
+    /// For a bridge it is the packet's last tick: one source packet can come back as several, each routed by
+    /// its own time, so a packet across a boundary would open the next segment as well.
+    private func audioPlanTicks(_ packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) -> Int64 {
+        guard packet.pointee.pts != Int64.min else { return Int64.min }
+        return av_rescale_q(
+            Self.heldAudioDecisionPts(pts: packet.pointee.pts, duration: packet.pointee.duration,
+                                      isBridged: audio.bridge != nil),
+            audio.sourceTimeBase, sourceVideoTimeBase)
+    }
+
+    static func heldAudioDecisionPts(pts: Int64, duration: Int64, isBridged: Bool) -> Int64 {
+        isBridged && duration > 1 ? SourceTimestampBounds.sum(pts, duration - 1) : pts
+    }
+
+    /// Mux held audio in read order up to the first packet that still waits. False when the muxer is gone.
+    private func releaseHeldAudio(audio: AudioConfig, all: Bool = false) -> Bool {
+        guard !heldAudio.isEmpty else { return true }
+        let lead = heldAudioHead == Int64.min || videoPlanHead == Int64.min
+            ? 0 : Double(SourceTimestampBounds.difference(heldAudioHead, videoPlanHead)) * sourceVideoTbSeconds
+        var written = 0
+        defer { heldAudio.removeFirst(written) }
+        for packet in heldAudio {
+            let ticks = audioPlanTicks(packet, audio: audio)
+            if !all, ticks != Int64.min {
+                let segment = segmentIndex(forSourcePts: ticks)
+                let local = segment - baseIndex
+                let boundary = vodCutter.boundaries.indices.contains(local) ? vodCutter.boundaries[local] : nil
+                if Self.heldAudioWaits(segment: segment, cutterSegment: vodCutter.current, boundary: boundary,
+                                       videoHead: videoPlanHead, leadSeconds: lead) { return true }
+            }
+            written += 1
+            if !muxAudio(packet, audio: audio) { return false }
+        }
+        heldAudioHead = Int64.min
+        return true
+    }
+
+    private func freeHeldAudio() {
+        for packet in heldAudio {
+            var pkt: UnsafeMutablePointer<AVPacket>? = packet
+            trackedPacketFree(&pkt)
+        }
+        heldAudio.removeAll()
+        heldAudioHead = Int64.min
+    }
+
+    /// Bridge or stream-copy one source audio packet, which this takes over. False when the muxer is gone.
+    private func muxAudio(_ packet: UnsafeMutablePointer<AVPacket>, audio: AudioConfig) -> Bool {
+        if let bridge = audio.bridge {
+            var pkt: UnsafeMutablePointer<AVPacket>? = packet
+            defer { trackedPacketFree(&pkt) }
+            let flacPackets: [UnsafeMutablePointer<AVPacket>]
+            do {
+                flacPackets = try bridge.feed(packet: packet)
+            } catch {
+                EngineLog.emit(
+                    "[HLSSegmentProducer] audio bridge.feed failed at dts=\(packet.pointee.dts): \(error)",
+                    category: .session
+                )
+                return true
+            }
+            guard writeBridgedAudio(flacPackets, audio: audio) else { return false }
+            if !isLive { noteBridgeFilledGaps(bridge) }
+            return true
+        }
+        if audio.stripAacAdts { Self.stripADTSHeader(packet) }
+        let thisAudioSeg: Int = isLive
+            ? liveCurrentSegmentIndex
+            : (audioFollowsVideoCut ? vodCutter.current : 0)
+        if let prev = pendingAudioPkt {
+            let prevSeg = streamCopyAudioSegmentIndex(prev, audio: audio)
+            guard let muxer = ensureMuxer(forSegmentIndex: prevSeg) else {
+                var pkt: UnsafeMutablePointer<AVPacket>? = prev
+                trackedPacketFree(&pkt)
+                pendingAudioPkt = nil
+                pkt = packet
+                trackedPacketFree(&pkt)
+                return false
+            }
+            finalizeAndWriteAudio(prev, nextDts: packet.pointee.dts, audio: audio, muxer: muxer)
+        }
+        pendingAudioPkt = packet
+        if isLive || audioFollowsVideoCut { pendingAudioSegIndex = thisAudioSeg }
+        return true
     }
 
     /// Route and mux packets a bridge returned. False when the muxer is gone; every packet is freed
@@ -5670,6 +5822,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// state when the gate re-aims, and with the producer on a restart.
     private var audioCadence: AudioCadenceLedger?
     private var audioCadenceChecked = false
+    private var audioCadenceSilenceEncodable: Bool?
+
+    /// Whether this track's silence encodes at all, asked once with zero frames. A shortened frame
+    /// whose fill then fails would start the next fragment early by the step.
+    private func audioCadenceSilenceEncodes(_ audio: AudioConfig) -> Bool {
+        if let known = audioCadenceSilenceEncodable { return known }
+        let outcome = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: 0, endTicks: 0,
+                                                     timeBase: AVRational(num: 1, den: 1), frames: 0,
+                                                     write: { silent in
+            var pkt: UnsafeMutablePointer<AVPacket>? = silent
+            trackedPacketFree(&pkt)
+        })
+        if case .streamed = outcome { audioCadenceSilenceEncodable = true } else { audioCadenceSilenceEncodable = false }
+        return audioCadenceSilenceEncodable!
+    }
     private var audioCadenceFills = 0
     private var audioCadenceFrames = 0
 
@@ -5910,22 +6077,18 @@ final class HLSSegmentProducer: @unchecked Sendable {
         if let kind = a53CodecKind, let observe = a53CaptionObserver,
            let data = packet.pointee.data, packet.pointee.pts != Int64.min {
             let size = Int(packet.pointee.size)
-            if A53SEIParser.mayContainA53(data, size) {
-                let extracted = A53SEIParser.triplets(in: data, size: size, codec: kind, framing: a53NALFraming)
-                if !extracted.isEmpty {
-                    observe(extracted,
-                            Self.foldingShiftBack(packet.pointee.pts, shift: videoShiftPts),
-                            Self.foldingShiftBack(packet.pointee.dts, shift: videoShiftPts),
-                            sourceVideoTimeBase)
-                }
-            }
+            // Pictures without caption data are reported too: they are the CEA-708 decoder's clock.
+            observe(A53SEIParser.triplets(in: data, size: size, codec: kind, framing: a53NALFraming),
+                    Self.foldingShiftBack(packet.pointee.pts, shift: videoShiftPts),
+                    Self.foldingShiftBack(packet.pointee.dts, shift: videoShiftPts),
+                    sourceVideoTimeBase)
         }
 
         // #260: capture the source axis BEFORE the rescale (after it the packet carries muxer TB) and the
         // keyframe flag while the packet is still ours. The item axis comes back out of writePacket: the write
         // blanks the packet, so it cannot be read off it afterwards, and the sanitizer can move it.
         let frameObserver = nativeVideoFrameTimeObserverProvider?()
-        let frameSourcePts = frameObserver == nil
+        let frameSourcePts = frameObserver == nil && !keepsSegmentFrameTimes
             ? Int64.min
             : Self.foldingShiftBack(packet.pointee.pts, shift: videoShiftPts)
         let frameIsKeyframe = (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0
@@ -5937,7 +6100,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // Sodalite#236: the retimer owns every packet of a 24p grid, so its window sees them all.
         let onGridMuxer = muxer.muxerVideoTimeBase.den == frameGrid?.outputTimeBase.den
         // The drift band starts afresh with every segment and keeps only the previous segment's side of a
-        // slot, so a restarted producer writes a segment as the continuous one did (AE#1273 has the exception).
+        // slot, so a restarted producer writes a segment as the continuous one did (AE#1273 and AE#1376 have the exceptions).
         frameGrid?.beginSegment(muxer.currentSegmentIndex)
         let gridded: (pts: Int64, dts: Int64, duration: Int64)?
         if !onGridMuxer {
@@ -6000,10 +6163,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
             tapForWrite.commit(sourceKey: tapSourceKey, item: item, decode: decode, epoch: epoch, isKeyframe: frameIsKeyframe)
         }
 
-        if let frameObserver,
+        if frameObserver != nil || keepsSegmentFrameTimes,
            let source = Self.cmTime(ticks: frameSourcePts, timeBase: sourceVideoTimeBase),
            let item = Self.cmTime(ticks: written.pts, timeBase: muxer.muxerVideoTimeBase) {
-            frameObserver(
+            frameObserver?(
                 NativeVideoFrameTime(
                     source: source,
                     item: item,
@@ -6012,6 +6175,13 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     epoch: epoch
                 )
             )
+            if keepsSegmentFrameTimes {
+                if segmentFrameTimes == nil {
+                    segmentFrameTimes = SegmentFrameTimes(
+                        sourceScale: source.timescale, itemScale: item.timescale)
+                }
+                segmentFrameTimes?.append(source: source, item: item, isKeyframe: frameIsKeyframe)
+            }
         }
 
         var pkt: UnsafeMutablePointer<AVPacket>? = packet
@@ -6078,6 +6248,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // The hole fill already wrote silence up to this packet; a remainder waits for the next one.
             if holeFrames == 0 { fillAudioCadence(before: packet, audio: audio, muxer: muxer) }
             settleAudioHoles(muxer: muxer)
+            if let nextDts, nextDts != Int64.min, dts != Int64.min,
+               let start = audioCadence?.fillStart(
+                   afterWriting: dts, before: av_rescale_q(nextDts, audio.inputTimeBase, muxer.muxerAudioTimeBase)),
+               start > dts, packet.pointee.duration > start - dts, audioCadenceSilenceEncodes(audio) {
+                packet.pointee.duration = start - dts
+            }
         }
         let prime = copyAudioPrimeCandidate(packet)
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0

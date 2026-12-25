@@ -14,6 +14,9 @@ public enum PlaybackState: Sendable, Equatable {
     /// host can run end-of-playback handling (mark-watched, autoplay-next, dismiss) without observing the
     /// AVPlayer directly, which is impossible on the software-decode path (#63). Cleared by the next
     /// `load(...)`. Transport calls (`seek`, `togglePlayPause`) are no-ops here; reload to replay.
+    /// The one exception is a seek made on the AVPlayer itself on the native route (AVKit's scrubber,
+    /// native PiP, `currentAVPlayer`): once the item stands more than 2 s from where it ended, the
+    /// state follows the transport again, and the next end publishes `.ended` again (AE#1353).
     case ended
     /// Terminal failure carrying a human-readable message. The text is a payload, not a classification key:
     /// part of it is the engine's own sentence naming the cause, the rest is forwarded from the failure
@@ -344,6 +347,26 @@ public struct DisplayCapabilities: Sendable, Equatable {
     }
 }
 
+/// Which closed-caption format the engine reads from captions embedded in the video (ATSC A/53
+/// `cc_data` in H.264 / HEVC SEI or MPEG-2 user data). US broadcasts carry CEA-608 and CEA-708 side
+/// by side, usually with the same words. Set with `LoadOptions.embeddedClosedCaptionPreference`.
+public enum EmbeddedClosedCaptionPreference: String, Sendable, Equatable, CaseIterable {
+    /// CEA-608 only. CEA-708 is not decoded. One caption track, id `AetherEngine.a53ClosedCaptionTrackID`.
+    case prefer608
+    /// CEA-708 where it carries text, CEA-608 where it does not. The main caption track keeps the id
+    /// `AetherEngine.a53ClosedCaptionTrackID`: it shows 708 service 1 while that service writes text
+    /// and falls back to 608 CC1 when it stops (a stream whose 708 packets are only padding, or a
+    /// stretch without 708). Further 708 services that carry text get a track each.
+    case prefer708
+    /// Both, as separate tracks: 608 CC1 on `AetherEngine.a53ClosedCaptionTrackID`, and every 708
+    /// service that carries text on `AetherEngine.cea708ClosedCaptionTrackIDBase` plus its number.
+    /// For a host that lets the viewer choose, and for checking one format against the other.
+    case both
+
+    /// The value `LoadOptions` starts with: 708 first, 608 as the fallback.
+    public static let engineDefault: EmbeddedClosedCaptionPreference = .prefer708
+}
+
 /// Deinterlacer selection for the software-decode path (interlaced MPEG-2 / VC-1 / MPEG-4, and
 /// interlaced H.264, which routes software because AVPlayer does not deinterlace, #107 /
 /// `VideoRoutingPolicy`).
@@ -376,15 +399,16 @@ public enum DeinterlaceFieldRate: String, Sendable, Equatable {
 /// (titles and credits made at video rate) still go through the deinterlacer `DeinterlaceMode`
 /// picks.
 public enum InverseTelecineMode: String, Sendable, Equatable {
-    /// A load-time sample decides (VOD, SD NTSC-rate interlaced MPEG-2 only). A sample that is not
-    /// clearly film keeps the deinterlacer, so true interlaced video plays as before.
+    /// A load-time sample decides, for VOD at 29.97 / 30 fps in interlaced MPEG-2, VC-1 or H.264; above
+    /// 576 lines only where the GPU runs the cadence filters. A sample that is not clearly film keeps
+    /// the deinterlacer, so true interlaced video plays as before.
     case auto
     /// Never: interlaced sources are deinterlaced, as before #853.
     case off
-    /// Always, without the sample, on any interlaced NTSC-rate (29.97 / 30 fps) source of a codec
-    /// that has no native route (MPEG-2, VC-1, MPEG-4 Part 2, not H.264 / HEVC / AV1), so the
-    /// display rate it asks for always meets the graph. On true interlaced video it drops one frame
-    /// in five.
+    /// Always, on any interlaced NTSC-rate (29.97 / 30 fps) source that plays on the software path
+    /// (MPEG-2, VC-1, MPEG-4 Part 2, interlaced H.264), so the display rate it asks for always meets
+    /// the graph. The sample still runs where the source can be read twice, for its log line only. On
+    /// true interlaced video it drops one frame in five.
     case force
 }
 
@@ -539,6 +563,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// Opt-in bounded repair of stalled SDR decoded output on native loopback playback.
     /// Enables frame observation independently of diagnostics. Default off; short gaps,
     /// unavailable output, PiP, background, external playback, pause and seeks never repair.
+    /// Output that shows only its keyframes counts as stalled too (AE#1346).
     public var nativeVideoFrameRecovery: Bool = false
 
     /// The host owns the retry after a verified live replay exhausts in-engine recovery: the engine
@@ -603,9 +628,9 @@ public struct LoadOptions: Sendable, Equatable {
     /// 10.4) and to a Profile 5 record whose VUI declares one; a Profile 5 or AV1 10.0 whose VUI says
     /// nothing has no base layer to present and keeps its route. A tuning field: correctable on the
     /// playing session through `reloadAtCurrentPosition(applying:)`. Takes precedence over
-    /// `forceDolbyVisionOnNonDVDisplay`, which asks for the opposite. The software path decodes the base
-    /// layer alone in any case, so there it only lifts the Profile 5 refusal (#176) for a record the VUI
-    /// contradicts.
+    /// `forceDolbyVisionOnNonDVDisplay`, which asks for the opposite. On the software path
+    /// it leaves the RPU off the frames of the same profiles, and lifts the Profile 5 refusal (#176) for a
+    /// record the VUI contradicts.
     ///
     /// `.baseLayerOnlyForProfile7` (AE#1157) is `.baseLayerOnly` for a Profile 7 source and `.automatic`
     /// for every other one, decided once the source is open. It is the per-library form of the same
@@ -719,10 +744,17 @@ public struct LoadOptions: Sendable, Equatable {
 
     /// Which scaler the upscale stage runs when `upscalesLowResolutionVideo` is on (AE#1039). `.automatic`
     /// (the default) is the route described there. `.lineArt` replaces it with a 2x line-art network
-    /// (Anime4K Upscale CNN S) made for animation, and widens the route to 1080p sources and 10-bit SDR.
+    /// (Anime4K, mode and size from `lineArt`) made for animation, and widens the route to 1080p sources
+    /// and 10-bit SDR.
     /// It suits drawn content only, so a host sets it per title (from the genre, or a per-show switch).
     /// Ignored while `upscalesLowResolutionVideo` is off. A tuning field like it.
     public var upscaleScaler: UpscaleScaler = .automatic
+
+    /// Which Anime4K mode and network size `.lineArt` runs (AE#1317). The default is today's `.lineArt`:
+    /// mode A (restore, then upscale) in the small size. Larger sizes cost about twice (medium) and four
+    /// times (large) as much GPU time; a size the device cannot keep up with steps down by itself
+    /// (`LineArtSettings`). Ignored unless `upscaleScaler` is `.lineArt`. A tuning field like it.
+    public var lineArt: LineArtSettings = LineArtSettings()
 
     /// Opt in to upscaling SDR 1080p sources (larger than 1280x720 on either axis, at most 1920x1080, so
     /// cropped rips such as 1916x1036 count) to the display with `UpscaleScaler.lanczos`. An Apple TV
@@ -746,6 +778,15 @@ public struct LoadOptions: Sendable, Equatable {
     /// that overruns the frame budget falls back to the separable Lanczos-3 for the session. Ignored while
     /// no Lanczos plan runs. A tuning field like `upscalesLowResolutionVideo`.
     public var ewaLanczos: EWALanczosSettings?
+
+    /// tvOS: leave a title that starts on a Dolby Digital Plus track with Atmos (E-AC-3 JOC) on the native
+    /// path instead of upscaling it, where the software path would drop the Atmos. That path, where the
+    /// upscaler runs, keeps it with `objectAudioRendering` on (decoded into a bed with heights, 5.1 at
+    /// 48 kHz, VOD) and mixes it to plain channels otherwise. Applies to every scaler and source size. Not when
+    /// something else already chose the software path, or when `audioShaping` is active, which decodes the
+    /// track anyway. Decided once per load from the track it starts on: switching to an Atmos track later
+    /// keeps the upscaler. No effect on iOS and macOS, whose software path keeps the Atmos. Default false.
+    public var upscaleYieldsToAtmos: Bool = false
 
     /// Opt in to picture processing for HDR10 titles brighter than the display (#957). nil (the default)
     /// is off.
@@ -846,7 +887,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// Bridge encoder for codecs that cannot stream-copy into fMP4 (TrueHD, DTS, DTS-HD MA, MP3, Opus, EAC3-from-MKV-without-dec3-extradata).
     ///
     /// - `.surroundCompat` (default): EAC3 128 kbps/ch. Surround on every sink, including a soundbar behind legacy ARC. Lossy; downmixes 7.1 to 5.1.
-    /// - `.lossless`: FLAC up to 7.1. Needs a sink that takes multichannel LPCM (an AVR over HDMI, or an AVR or soundbar on eARC); legacy-ARC routes silently downmix to stereo. The engine cannot tell the two apart from the route (AE#794).
+    /// - `.lossless`: FLAC up to 7.1. Needs a sink that takes multichannel LPCM (an AVR over HDMI, or an AVR or soundbar on eARC); legacy-ARC routes silently downmix to stereo. The engine cannot tell the two apart from the route (AE#794). It also ranks a lossless track ahead of a lossy one of the same language in the `preferredAudioLanguages` pick (AE#1303).
     public var audioBridgeMode: AudioBridgeMode
 
     /// TrueHD Atmos and DTS:X delivery (#731). `.off` (default) keeps `audioBridgeMode`'s 7.1 channel
@@ -864,6 +905,76 @@ public struct LoadOptions: Sendable, Equatable {
     /// a switch between them needs no reload (AE#1060). Also stops the initial track pick from preferring
     /// a DTS:X track for its heights.
     public var rendersDTSXObjectAudio: Bool = true
+
+    /// tvOS, experimental: the codecs that go to an HDMI receiver undecoded, wrapped into IEC 61937 bursts,
+    /// so the receiver shows and decodes the original format. Empty (the default) decodes everything.
+    /// A DTS-HD track goes whole with `.dtsHD`, as its core with only `.dts`, and decodes with neither, so
+    /// a sink that decodes TrueHD but not DTS-HD (a Sonos) takes `[.ac3, .eac3, .dts, .trueHD]` (AE#1327).
+    /// Takes the FFmpeg host, also under a picture. Needs Continuous Audio Connection off in the tvOS
+    /// settings: with it on, tvOS wraps every output in Dolby MAT, so the engine detects it and decodes as
+    /// before. The bursts go out through Remote IO with the renderer as the clock (AE#1302, see
+    /// `docs/formats.md`). TrueHD needs eight PCM channels at 192 kHz arriving bit for bit, and decodes where
+    /// tvOS grants fewer than eight channels. It also needs `audioBitstreamMediaClock` and
+    /// the `BitstreamMediaClock` trait, and decodes without them.
+    public var audioBitstreamPassthroughCodecs: Set<BitstreamCodec> = []
+
+    /// tvOS, experimental: DTS-HD under `.dtsHD` goes over eight channels at 192 kHz (HDMI high bit rate)
+    /// instead of stereo, through Remote IO like TrueHD. The wider transport carries the DTS:X peaks that
+    /// stereo has to send as their core. Off by default: a Samsung HW-Q990F locked on it, two Denons
+    /// (AVR-X1700H, AVR-X1800H) played eight-channel bursts as noise (AE#1302). Where tvOS grants fewer
+    /// than eight channels, DTS-HD goes in stereo as without this. Also needs `audioBitstreamMediaClock` and
+    /// the `BitstreamMediaClock` trait; without them DTS-HD always goes in stereo.
+    public var audioBitstreamDTSHDHighBitRate: Bool = false
+
+    /// tvOS, experimental: a DTS:X track decodes instead of going out over the stereo transport, whole or as
+    /// its core. Many DTS:X frames do not fit there and go as the core alone, so a receiver can keep switching
+    /// between DTS-HD and DTS and drop out each time (Denon AVR-X1700H, Sony STR-DH790, AE#1302). Decoded, the
+    /// track stays lossless, with heights under `objectAudioRendering`. Other DTS tracks are not affected, and
+    /// with `audioBitstreamDTSHDHighBitRate` DTS:X still goes whole where that option takes effect. Goes by
+    /// the profile the probe found, which misses some DTS:X tracks.
+    public var audioBitstreamDecodesDTSX: Bool = false
+
+    /// tvOS, experimental: names the HDMI output as the clock Remote IO runs on, through a Remote IO property
+    /// Apple does not document (2024). Needs the `BitstreamMediaClock` package trait; without it the code is
+    /// not compiled and this does nothing. App Store Review Guideline 2.5.1 allows public APIs only, so leave
+    /// the trait off in an App Store build. Eight-channel transports (TrueHD, DTS-HD at high bit rate) only
+    /// go out with this on, because every receiver tested without it played them as noise. Stereo transports
+    /// do not need it: the engine gets the right clock with a short silent Atmos clip (AE#1302).
+    public var audioBitstreamMediaClock: Bool = false
+
+    /// Shorthand for `audioBitstreamPassthroughCodecs`: true adds `BitstreamCodec.compressed` (and
+    /// `BitstreamCodec.lossless` if `audioBitstreamPassthroughLossless` is set), false empties the set.
+    @available(*, deprecated, message: "Use audioBitstreamPassthroughCodecs")
+    public var audioBitstreamPassthrough: Bool {
+        get { !audioBitstreamPassthroughCodecs.isEmpty }
+        set {
+            guard newValue else { audioBitstreamPassthroughCodecs = []; return }
+            let wasEmpty = audioBitstreamPassthroughCodecs.isEmpty
+            audioBitstreamPassthroughCodecs.formUnion(BitstreamCodec.compressed)
+            if wasEmpty, legacyBitstreamLossless { audioBitstreamPassthroughCodecs.formUnion(BitstreamCodec.lossless) }
+        }
+    }
+
+    /// Shorthand for `audioBitstreamPassthroughCodecs`, with the old rule that it only counts while
+    /// passthrough is on: true adds `BitstreamCodec.lossless` to a set that is not empty, false takes it out.
+    @available(*, deprecated, message: "Use audioBitstreamPassthroughCodecs")
+    public var audioBitstreamPassthroughLossless: Bool {
+        get {
+            audioBitstreamPassthroughCodecs.isEmpty ? legacyBitstreamLossless
+                : audioBitstreamPassthroughCodecs.isSuperset(of: BitstreamCodec.lossless)
+        }
+        set {
+            legacyBitstreamLossless = newValue
+            guard !audioBitstreamPassthroughCodecs.isEmpty else { return }
+            if newValue { audioBitstreamPassthroughCodecs.formUnion(BitstreamCodec.lossless) }
+            else { audioBitstreamPassthroughCodecs.subtract(BitstreamCodec.lossless) }
+        }
+    }
+
+    /// The deprecated lossless switch as the host last set it. Lossless set first and passthrough after
+    /// still sends TrueHD and DTS-HD, as it did when the two were separate flags. It only counts while the
+    /// set is empty: a set the host wrote itself is never widened by it.
+    var legacyBitstreamLossless = false
 
     /// How a 3D source is presented where the system shows stereo (visionOS; elsewhere every source plays
     /// 2D as before). `.automatic` (default) keeps an MV-HEVC stream's second view and presents the frame
@@ -889,6 +1000,24 @@ public struct LoadOptions: Sendable, Equatable {
     /// the same box, so the presentation size never changes mid-session. nil (default) changes nothing.
     /// A tuning field: `reloadAtCurrentPosition(applying:)` carries a change.
     public var declaredPictureArea: CGRect? = nil
+
+    /// Measure the picture area while loading and declare it like `declaredPictureArea` (AE#1260). The
+    /// engine samples keyframes spread over the film (`PictureAreaSurvey`) before the session builds its
+    /// first init, and declares the area only when the samples clearly agree. Otherwise it declares
+    /// nothing and the film starts as it would without the option. `AetherEngine.detectedPictureArea`
+    /// publishes the answer either way.
+    ///
+    /// The survey adds up to `pictureAreaDetectionBudgetSeconds` to the start. It runs only where a
+    /// declared area could apply (an SDR VOD on the native route, no crop in the source), and not at all
+    /// when `declaredPictureArea` is set, which always wins. A reload of the same source reuses the
+    /// answer. A passage wider than the rest that falls between samples stays cropped for the session,
+    /// so pass a known area instead when there is one. Default `false`.
+    public var declaresDetectedPictureArea: Bool = false
+
+    /// The most the `declaresDetectedPictureArea` survey may add to a load, in seconds. A survey that has
+    /// no clear answer by then declares nothing. A Mac took all 35 samples of a local 1080p file in 0.4 to
+    /// 0.5 s; a slow remote source fits fewer and gives up more often. Default 3.
+    public var pictureAreaDetectionBudgetSeconds: Double = 3
 
     /// Treat the source as a live stream. `seek(to:)` becomes a no-op; `isLive` surface reflects this for host UIs. Set explicitly: auto-detection from `probe.durationSeconds == 0` is too noisy (VOD MKVs with broken duration headers). Default `false`.
     public var isLive: Bool
@@ -1073,6 +1202,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// the join, a seek or a pause. Ignored for VOD, and on the software path, whose resume rule is its
     /// own (`liveEdgeCushionSeconds` sets its cushion). Non-finite or non-positive values read as nil.
     public var liveRebufferResumeSeconds: Double? = nil
+
+    /// Catch up to the playlist hold-back after a live-only loopback stall or outage.
+    /// Turn off when the host manages its own rewind. A DVR window always keeps its position.
+    public var rejoinsLiveEdgeAfterStall: Bool = true
 
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
@@ -1286,6 +1419,31 @@ public struct LoadOptions: Sendable, Equatable {
     /// so a reload cannot change it. Default false, which is every reader shipped so far.
     public var heldSourceConnection: Bool = false
 
+    /// Let every reader of an HTTP(S) VOD source share the bytes the session has already fetched,
+    /// so a byte range crosses the link once. With this on, the session keeps one in-memory store
+    /// of source bytes in 4 MiB blocks. The playback reader, the subtitle forward prefetcher and
+    /// its landing reader, the scrub restart and every reopen of the source read from it first and
+    /// fetch only what it does not hold. When two readers want the same stretch, one fetches and the
+    /// other follows its bytes; the playback reader never waits on a side reader and takes the
+    /// stretch over instead. The store is bounded by `sourceByteStoreMemoryBytes`. It is created at
+    /// load, kept across scrub restarts, reopens and reloads, and dropped by `stop()` and the next
+    /// `load()`; a background teardown empties it. If the source's length or validators (a strong `ETag`,
+    /// `Last-Modified`) change mid-session, the store empties and stays off for the session.
+    ///
+    /// With `heldSourceConnection` or `sequentialOrigin` the playback reader's one request writes into
+    /// the store and the side readers read only from it, never sending a request of their own: they
+    /// wait for bytes the playback reader will bring and read end of file where it will not.
+    ///
+    /// Ignored for live sources, custom readers and `nativeRemoteHLS`. Names the session rather than
+    /// tuning it, so a reload cannot change it. Default false, which leaves every request exactly as
+    /// before.
+    public var sharesSourceBytes: Bool = false
+
+    /// The memory the `sharesSourceBytes` store may hold, in bytes. nil uses the platform budget:
+    /// 64 MiB on iOS, tvOS and visionOS and 256 MiB on macOS. Values below one 4 MiB block are
+    /// raised to one block. No effect without `sharesSourceBytes`. Default nil.
+    public var sourceByteStoreMemoryBytes: Int? = nil
+
     /// Trusted media duration in seconds, overriding the container/estimate-derived value (same
     /// trust family as the disc MPLS/IFO override, AE#105). Required alongside
     /// `sequentialOrigin` for VOD sources: with the tail read gone the demuxer resolves no
@@ -1330,7 +1488,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// there) or not at all (`skipsContainerAttachments`). Default false.
     public var readsContainerAttachmentsAtFirstFrame: Bool = false
 
-    /// Ordered audio-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`). When non-empty and no explicit `audioSourceStreamIndex` is passed to `load`, the engine resolves the first-frame audio track from its single internal probe: the first track whose language matches an entry (preferences scanned in order, case-insensitive, ISO 639-1/2 B+T and English-name synonyms), falling back to the container default when none match. This lets a host honor a saved language preference on the first frame from one open, instead of probing separately or reloading via `selectAudioTrack` after load (#72). An explicit `audioSourceStreamIndex` still wins. Default empty.
+    /// Ordered audio-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`). When non-empty and no explicit `audioSourceStreamIndex` is passed to `load`, the engine resolves the first-frame audio track from its single internal probe: the first track whose language matches an entry (preferences scanned in order, case-insensitive, ISO 639-1/2 B+T and English-name synonyms), falling back to the container default when none match. Within a language the programme mix beats commentary and audio description, and under `audioBridgeMode == .lossless` a lossless track beats a lossy one with no more channels than it (AE#1303). This lets a host honor a saved language preference on the first frame from one open, instead of probing separately or reloading via `selectAudioTrack` after load (#72). An explicit `audioSourceStreamIndex` still wins. Default empty.
     public var preferredAudioLanguages: [String]
 
     /// Ordered subtitle-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`).
@@ -1454,9 +1612,12 @@ public struct LoadOptions: Sendable, Equatable {
         copy.progressiveSegmentDelivery = true
         copy.autoplay = true
         // None of these changes a byte of a segment. `vodSegmentDuration` does, and stays in the key.
+        // So does `embeddedClosedCaptionPreference`: the parked captions hold only the formats it read.
         copy.vodStartsPromptly = false
         copy.sourceTailPrefetchBytes = nil
         copy.boundsResumedHeadFetch = false
+        copy.sharesSourceBytes = false
+        copy.sourceByteStoreMemoryBytes = nil
         return copy
     }
 
@@ -1516,6 +1677,12 @@ public struct LoadOptions: Sendable, Equatable {
     /// libzvbi does not flag as a subtitle page. Only affects teletext streams (#107).
     public var teletextPage: Int? = nil
 
+    /// Which closed-caption format to read from captions embedded in the video: CEA-608, CEA-708 with
+    /// 608 as fallback, or both as separate tracks. See `EmbeddedClosedCaptionPreference`. Default
+    /// `.prefer708` (`EmbeddedClosedCaptionPreference.engineDefault`). A caption track of its own in
+    /// the container (QuickTime `c608`) carries 608 only and is not affected.
+    public var embeddedClosedCaptionPreference: EmbeddedClosedCaptionPreference = .engineDefault
+
     /// Deinterlacer for the software-decode path: `.auto` (default) tries the Metal/VideoToolbox
     /// hardware graph and falls back to software bwdif; `.software` forces the CPU path. See
     /// `DeinterlaceMode`.
@@ -1573,7 +1740,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// forward-only source, MVC carriage), so forcing native past those buys a black screen.
     ///
     /// `.software` does not suspend the guards downstream of the routing decision, and must not: a
-    /// source whose only signal is IPT-PQ-c2 (Dolby Vision HEVC P5, AV1 P10.0) still fails the load
+    /// Dolby Vision Profile 5 VideoToolbox cannot open there (or Profile 20, 3D) still fails the load
     /// with `dolbyVisionUnplayableOnSoftwarePath` rather than decoding as YCbCr and rendering
     /// green/purple, and a demuxed-audio live source still fails rather than playing silent.
     /// `nativeRemoteHLS` is a different route entirely (AVPlayer plays the remote playlist, nothing
@@ -1670,6 +1837,8 @@ public struct LoadOptions: Sendable, Equatable {
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
         ewaLanczos: EWALanczosSettings? = nil,
+        upscaleYieldsToAtmos: Bool = false,
+        lineArt: LineArtSettings = LineArtSettings(),
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
@@ -1680,6 +1849,8 @@ public struct LoadOptions: Sendable, Equatable {
         rendersDTSXObjectAudio: Bool = true,
         stereoPresentation: StereoPresentation = .automatic,
         declaredPictureArea: CGRect? = nil,
+        declaresDetectedPictureArea: Bool = false,
+        pictureAreaDetectionBudgetSeconds: Double = 3,
         isLive: Bool = false,
         audioOnly: Bool = false,
         dvrWindowSeconds: Double? = nil,
@@ -1695,6 +1866,7 @@ public struct LoadOptions: Sendable, Equatable {
         recordingLookbackSeconds: Double = 0,
         liveJoinStartsImmediately: Bool = true,
         liveRebufferResumeSeconds: Double? = nil,
+        rejoinsLiveEdgeAfterStall: Bool = true,
         liveJoinsAtPlaylistStart: Bool = false,
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
@@ -1734,6 +1906,7 @@ public struct LoadOptions: Sendable, Equatable {
         progressiveSegmentDelivery: Bool = true,
         autoplay: Bool = true,
         teletextPage: Int? = nil,
+        embeddedClosedCaptionPreference: EmbeddedClosedCaptionPreference = .engineDefault,
         audioDelaySeconds: Double = 0,
         audioShaping: AudioShaping = AudioShaping(),
         normalizationGainDB: Double? = nil,
@@ -1765,8 +1938,10 @@ public struct LoadOptions: Sendable, Equatable {
         self.foldsDolbyVisionFEL = foldsDolbyVisionFEL
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
+        self.lineArt = lineArt
         self.upscalesFullHDVideo = upscalesFullHDVideo
         self.ewaLanczos = ewaLanczos
+        self.upscaleYieldsToAtmos = upscaleYieldsToAtmos
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
@@ -1777,6 +1952,8 @@ public struct LoadOptions: Sendable, Equatable {
         self.rendersDTSXObjectAudio = rendersDTSXObjectAudio
         self.stereoPresentation = stereoPresentation
         self.declaredPictureArea = declaredPictureArea
+        self.declaresDetectedPictureArea = declaresDetectedPictureArea
+        self.pictureAreaDetectionBudgetSeconds = pictureAreaDetectionBudgetSeconds
         self.isLive = isLive
         self.audioOnly = audioOnly
         self.dvrWindowSeconds = dvrWindowSeconds
@@ -1792,6 +1969,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.recordingLookbackSeconds = recordingLookbackSeconds
         self.liveJoinStartsImmediately = liveJoinStartsImmediately
         self.liveRebufferResumeSeconds = liveRebufferResumeSeconds
+        self.rejoinsLiveEdgeAfterStall = rejoinsLiveEdgeAfterStall
         self.liveJoinsAtPlaylistStart = liveJoinsAtPlaylistStart
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS
@@ -1831,6 +2009,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.progressiveSegmentDelivery = progressiveSegmentDelivery
         self.autoplay = autoplay
         self.teletextPage = teletextPage
+        self.embeddedClosedCaptionPreference = embeddedClosedCaptionPreference
         self.audioDelaySeconds = audioDelaySeconds
         self.audioShaping = audioShaping.clamped
         self.normalizationGainDB = normalizationGainDB.flatMap {
@@ -2581,8 +2760,8 @@ import AetherLibavutil
 /// Hollywood L R C LFE Ls Rs Lsr Rsr", but those are two different layouts. The Hollywood order IS
 /// MPEG_7_1_C; `AAC_7_1` is FC FLc FRc FL FR BL BR LFE. The tag never matched the prose.
 ///
-/// Every tag below was verified channel by channel against the resampler's order through a real
-/// downmix: all of them place all channels identically.
+/// The tests compare these tags with the resampler's order. 7.1 needs an eight-channel check
+/// because a stereo downmix folds the side and rear pairs together.
 func audioChannelLayoutTag(for channels: Int32) -> AudioChannelLayoutTag {
     switch channels {
     case 1:  return kAudioChannelLayoutTag_Mono            // FC, and a mono track is not a centre
@@ -2592,7 +2771,7 @@ func audioChannelLayoutTag(for channels: Int32) -> AudioChannelLayoutTag {
     case 5:  return kAudioChannelLayoutTag_MPEG_5_0_A      // FL FR FC BL BR
     case 6:  return kAudioChannelLayoutTag_MPEG_5_1_A      // FL FR FC LFE BL BR
     case 7:  return kAudioChannelLayoutTag_MPEG_6_1_A      // FL FR FC LFE BL BR BC
-    case 8:  return kAudioChannelLayoutTag_MPEG_7_1_C      // FL FR FC LFE BL BR Ls Rs
+    case 8:  return kAudioChannelLayoutTag_WAVE_7_1        // FL FR FC LFE BL BR SL SR
     default: return kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)
     }
 }
@@ -2620,14 +2799,62 @@ public enum UpscaleScaler: Sendable, Hashable {
     /// no super-resolution factor fits; anything larger gets `.lanczos` (SDR 8 or 10-bit, AE#1229).
     /// `UpscaleStatus.scaler` names the one that runs.
     case automatic
-    /// A 2x line-art network for animation (Anime4K Upscale CNN S, half precision), then a bilinear
-    /// resample to the target where 2x does not land on it. SDR 8 or 10-bit 4:2:0 up to 1920x1080.
+    /// A 2x line-art network for animation (Anime4K, half precision; `LoadOptions.lineArt` picks the mode
+    /// and size), then a bilinear resample to the target where 2x does not land on it. SDR 8 or 10-bit
+    /// 4:2:0 up to 1920x1080.
     case lineArt
     /// Lanczos-3 on the Y'CbCr planes, no network and no RGB round trip: a separable pass along the rows,
     /// then along the columns, straight to the target. SDR 8 or 10-bit 4:2:0 up to 1920x1080. What
     /// `LoadOptions.upscalesFullHDVideo` runs, and what a 1080p line-art stage falls back to when it
     /// overruns.
     case lanczos
+}
+
+/// What the line-art scaler runs (`LoadOptions.lineArt`, AE#1317): one of Anime4K's modes in one of its
+/// network sizes, ported to Metal with the weights unchanged. Anime4K's own advice is that "the correct mode
+/// is the one that looks best"; the notes on each mode are its documentation's.
+///
+/// **Cost.** Per source pixel, relative to the small upscale alone: `.restore` and `.restoreSoft` about 1.9x
+/// small, 4.2x medium, 8.6x large; `.denoise` and `.upscaleOnly` 1x, 2.1x and 4.4x. On an A15 Apple TV the
+/// small upscale alone takes 8.6 ms for 1080p to 2160p, and mode A small 15.6 ms.
+///
+/// **Stepping down.** A rung that overruns the frame budget gives way to the next one down: one size
+/// smaller in the same mode, then, from small, the bare upscale (for a mode with a restore network), then
+/// the automatic route or Lanczos (`UpscaleScaler.lineArt`). `UpscaleStatus.lineArt` says which rung runs.
+public struct LineArtSettings: Sendable, Hashable {
+    public enum Mode: String, Sendable, Hashable, CaseIterable {
+        /// Mode A: Clamp_Highlights, Restore CNN, then Upscale CNN x2. For most 1080p anime and older 720p
+        /// and SD anime: blur, resampling artifacts, compression smear. Reconstructs lines and darkens
+        /// them; can smooth grain and painted texture away.
+        case restore
+        /// Mode B: Clamp_Highlights, Restore CNN Soft, then Upscale CNN x2. For most 720p anime and 1080p
+        /// downscaled to 720p: little blur, some ringing. Gentler than `.restore`.
+        case restoreSoft
+        /// Mode C: Clamp_Highlights, then Upscale Denoise CNN x2, no restore network. For clean sources with
+        /// no degradation; reduces noise, can amplify ringing that is already there. Costs what
+        /// `.upscaleOnly` does.
+        case denoise
+        /// Upscale CNN x2 alone: keeps grain and texture as they are, only sharper than Lanczos. The cheapest,
+        /// and the rung every mode with a restore network steps down to last.
+        case upscaleOnly
+    }
+
+    /// Anime4K's network sizes. VL and UL are left out: VL alone took 96 ms a frame for 1080p on an A15.
+    public enum Size: Int, Sendable, Hashable, CaseIterable, Comparable {
+        case small
+        case medium
+        case large
+
+        public static func < (lhs: Size, rhs: Size) -> Bool { lhs.rawValue < rhs.rawValue }
+    }
+
+    public var mode: Mode
+    public var size: Size
+
+    public init(mode: Mode = .restore, size: Size = .small) {
+        self.mode = mode
+        self.size = size
+    }
 }
 
 /// libplacebo's EWA ("elliptical weighted average") Lanczos, as `LoadOptions.ewaLanczos` runs it in place
@@ -2681,11 +2908,22 @@ public struct UpscaleStatus: Sendable, Equatable {
     /// The EWA settings a `.lanczos` stage runs (`LoadOptions.ewaLanczos`), nil for the separable Lanczos-3
     /// and every other scaler. nil again after EWA overran and fell back.
     public let ewaLanczos: EWALanczosSettings?
+    /// The rung a `.lineArt` stage runs (`LoadOptions.lineArt`), nil for every other scaler. Below the
+    /// requested one after an overrun stepped down, with `degraded` true.
+    public let lineArt: LineArtSettings?
+    /// Set while the picture is zoomed (`AetherEngine.setFillPictureArea`) and the stage scales only the
+    /// visible part of it, normalized to the source picture, in one Lanczos-3 pass to the screen pixels it
+    /// covers. `scaler` then reads `.lanczos` (with `ewaLanczos` nil) and `targetSize` is that part's size on
+    /// screen; both come back when the zoom ends. nil for the whole frame, which line art and the ML pass
+    /// keep under a zoom.
+    public let window: CGRect?
 
     init(plan: UpscalePlan, degraded: Bool = false, disabledReason: String? = nil) {
         sourceSize = CGSize(width: plan.sourceWidth, height: plan.sourceHeight)
         scaler = plan.scaler
         ewaLanczos = plan.ewa
+        lineArt = plan.scaler == .lineArt ? plan.lineArt : nil
+        window = plan.window?.normalized(toWidth: plan.sourceWidth, height: plan.sourceHeight)
         mlScale = plan.mlScale
         targetSize = CGSize(width: plan.targetWidth, height: plan.targetHeight)
         self.degraded = degraded
@@ -2707,14 +2945,18 @@ public struct UpscaleStatus: Sendable, Equatable {
                       degraded: current?.degraded ?? false,
                       scaler: current?.scaler ?? plan.scaler,
                       ewaLanczos: current.map(\.ewaLanczos) ?? plan.ewa,
+                      lineArt: current.map(\.lineArt) ?? (plan.scaler == .lineArt ? plan.lineArt : nil),
+                      window: current?.window,
                       disabledReason: reason)
     }
 
     private init(sourceSize: CGSize, mlScale: Float?, targetSize: CGSize, degraded: Bool, scaler: UpscaleScaler,
-                 ewaLanczos: EWALanczosSettings?, disabledReason: String?) {
+                 ewaLanczos: EWALanczosSettings?, lineArt: LineArtSettings?, window: CGRect?, disabledReason: String?) {
         self.sourceSize = sourceSize
         self.scaler = scaler
         self.ewaLanczos = ewaLanczos
+        self.lineArt = lineArt
+        self.window = window
         self.mlScale = mlScale
         self.targetSize = targetSize
         self.degraded = degraded
