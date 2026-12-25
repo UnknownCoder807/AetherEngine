@@ -5636,6 +5636,10 @@ final class SoftwarePlaybackHost {
     /// AE#1249: a running recording's duration grows with every playlist refresh, so the seek clamp and
     /// the host's scrub bar follow it. One last read once the recording is complete.
     private func followGrowingDuration() {
+        // Snappier: a recording in progress read as one growing file has no playlist to refresh.
+        // Its length follows its size, so a skip into what was recorded since the open is a seek
+        // inside this session and not a reason for the host to open the file again.
+        if let grown = demuxer?.growingDurationEstimate, grown > duration { duration = grown }
         guard let reader = growingReader else { return }
         // Growth first: a final refresh landing between the two reads then still publishes its length.
         let stillGrowing = reader.sourceIsGrowing

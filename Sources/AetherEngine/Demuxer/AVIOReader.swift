@@ -161,6 +161,33 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
     /// The origin answered a growing file without the marker: it has finished, so the next
     /// read at `fileSize` is the real end.
     private var growingFinished = false
+    /// Snappier: above zero while the demuxer is opening the file or seeking in it. A read at
+    /// `fileSize` then answers the end at once instead of waiting for the file to grow: only a
+    /// read that plays forward should wait there. Without this each skip in a recording in
+    /// progress sat 2 to 6 s on the last byte with no picture (report of 23 Dec 2026), because
+    /// the duration pass and the timestamp search both read the tail. Under winCond.
+    private var growthWaitHolds = 0
+
+    /// Stop reads at the end of a growing file from waiting, until `releaseGrowthWait()`. Nests.
+    func holdGrowthWait() {
+        winCond.lock()
+        growthWaitHolds += 1
+        winCond.unlock()
+    }
+
+    func releaseGrowthWait() {
+        winCond.lock()
+        growthWaitHolds = max(0, growthWaitHolds - 1)
+        winCond.unlock()
+    }
+
+    /// The size written so far of a file still being written (or one that was when this reader
+    /// opened it), nil for any other source. It moves with every answer from the origin.
+    var growingSourceSize: Int64? {
+        winCond.lock()
+        defer { winCond.unlock() }
+        return growingSource && !isLive && fileSize > 0 ? fileSize : nil
+    }
     /// Snappier: the host declared this file growing until this time
     /// (`SourceOpenPolicy.growingUntil`, catch-up of a programme still on air). The origin
     /// carries no marker, so its answers never say "finished": the file ends when it stops
@@ -2836,6 +2863,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
                     // next read at the end waits for the file to grow, as the persistent path does.
                     winCond.lock()
                     let waitsForGrowth = !isLive && growingSource && !growingFinished && fileSize > 0
+                        && growthWaitHolds == 0
                     let knownSize = fileSize
                     winCond.unlock()
                     if waitsForGrowth, totalRead == 0 {
@@ -3134,7 +3162,7 @@ final class AVIOReader: AVIOProvider, @unchecked Sendable {
             if !isLive, fileSize > 0, position >= fileSize {
                 // Snappier: a recording still in progress. Hand back what this read has first;
                 // the next read at the end waits for the file to grow.
-                if growingSource, !growingFinished, totalRead == 0 {
+                if growingSource, !growingFinished, totalRead == 0, growthWaitHolds == 0 {
                     let knownSize = fileSize
                     winCond.unlock()
                     let growth = awaitGrowingSource(beyond: knownSize)

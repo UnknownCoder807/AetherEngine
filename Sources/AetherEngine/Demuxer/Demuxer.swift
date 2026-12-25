@@ -1608,7 +1608,13 @@ public final class Demuxer: @unchecked Sendable {
         let bytesBefore = ctx.pointee.pb?.pointee.bytes_read ?? 0
         let callStart = DispatchTime.now().uptimeNanoseconds
         interrupt.armHeaderWait(ctx, startedAt: callStart)
+        // The duration pass reads the tail. On a file still being written it takes the end as it
+        // stands, and the size and length it saw are what `growingDurationEstimate` scales from.
+        let growingReader = avioProvider as? AVIOReader
+        growingReader?.holdGrowthWait()
         let findRet = avformat_find_stream_info(ctx, nil)
+        growingReader?.releaseGrowthWait()
+        growingOpenSize = growingReader?.growingSourceSize
         let headerWaitReleasedAfter = interrupt.disarmHeaderWait()
         let callReturn = DispatchTime.now().uptimeNanoseconds
         unparkUnresolvableAudio(ctx, parked)
@@ -2569,6 +2575,24 @@ public final class Demuxer: @unchecked Sendable {
             EngineLog.emit("[Demuxer]   stream[\(i)] type=\(typeName) codec=\(codecName) \(codecpar.pointee.width)x\(codecpar.pointee.height)", category: .demux)
         }
         #endif
+    }
+
+    /// The size a file still being written had when its duration was read at open, nil otherwise.
+    private var growingOpenSize: Int64?
+
+    /// How long a file still being written is by now: its duration at open, scaled by how much
+    /// it has grown in bytes since. nil for any other source, and until it has grown. An
+    /// estimate (it assumes the bitrate so far holds), so a seek may land a little short of it.
+    var growingDurationEstimate: Double? {
+        guard let openSize = growingOpenSize, openSize > 0,
+              let size = (avioProvider as? AVIOReader)?.growingSourceSize, size > openSize else { return nil }
+        return Self.growingDuration(atOpen: duration, openSize: openSize, size: size)
+    }
+
+    /// nil unless the file has grown and had a length at open.
+    static func growingDuration(atOpen: Double, openSize: Int64, size: Int64) -> Double? {
+        guard atOpen > 0, openSize > 0, size > openSize else { return nil }
+        return atOpen * Double(size) / Double(openSize)
     }
 
     var duration: Double {
@@ -4103,7 +4127,7 @@ public final class Demuxer: @unchecked Sendable {
         // seekable by design, so live callers keep their own rules.
         guard beginByteSpaceRepositionLocked(ctx) else { return false }
         if seekByDiscMapsLocked(ctx, sourceSeconds: seconds) { return true }
-        let ret = avformat_seek_file(ctx, -1, Int64.min, timestamp, Int64.max, 0)
+        let ret = seekFileWithoutGrowthWait(ctx, -1, Int64.min, timestamp, Int64.max)
         if ret < 0 {
             #if DEBUG
             EngineLog.emit("[Demuxer] Seek to \(seconds)s failed: \(ret)", category: .demux)
@@ -4131,7 +4155,7 @@ public final class Demuxer: @unchecked Sendable {
         let aim = timestamp &- margin
         noteCompositionRepairSeekLocked()
         guard beginByteSpaceRepositionLocked(ctx) else { return false }
-        return avformat_seek_file(ctx, streamIndex, Int64.min, aim, aim, 0) >= 0
+        return seekFileWithoutGrowthWait(ctx, streamIndex, Int64.min, aim, aim) >= 0
     }
 
     /// Seek on one stream's native timestamp axis, never before `timestamp`.
@@ -4166,14 +4190,7 @@ public final class Demuxer: @unchecked Sendable {
            seekByDiscMapsLocked(ctx, sourceSeconds: Double(timestamp) * Double(timeBase.num) / Double(timeBase.den)) {
             return true
         }
-        let ret = avformat_seek_file(
-            ctx,
-            streamIndex,
-            timestamp,
-            timestamp,
-            Int64.max,
-            0
-        )
+        let ret = seekFileWithoutGrowthWait(ctx, streamIndex, timestamp, timestamp, Int64.max)
         if ret < 0 {
             EngineLog.emit(
                 "[Demuxer] Seek to stream \(streamIndex) timestamp \(timestamp) failed: \(ret)",
@@ -4187,7 +4204,7 @@ public final class Demuxer: @unchecked Sendable {
             // in the index (measured: start at 150 s, seek to 52 s, landed at 116 s). Landing on
             // the sync sample before the target costs at most that one fragment, which the
             // producer's gate drops.
-            let back = avformat_seek_file(ctx, streamIndex, Int64.min, timestamp, timestamp, 0)
+            let back = seekFileWithoutGrowthWait(ctx, streamIndex, Int64.min, timestamp, timestamp)
             EngineLog.emit(
                 "[Demuxer] AE#859: forward seek on stream \(streamIndex) to \(timestamp) crossed an "
                 + "unread fragment; landed on the preceding sync sample instead (ret=\(back))",
@@ -4196,6 +4213,19 @@ public final class Demuxer: @unchecked Sendable {
         }
         finishByteSpaceRepositionLocked(ctx)
         return ret >= 0
+    }
+
+    /// A timestamp seek that does not wait at the end of a file still being written. The search
+    /// reads the tail for the last timestamp, and a growing file's reader otherwise waits there
+    /// for more bytes (`AVIOReader.holdGrowthWait`). Caller holds `accessLock`.
+    private func seekFileWithoutGrowthWait(
+        _ ctx: UnsafeMutablePointer<AVFormatContext>, _ streamIndex: Int32,
+        _ minTimestamp: Int64, _ timestamp: Int64, _ maxTimestamp: Int64
+    ) -> Int32 {
+        let reader = avioProvider as? AVIOReader
+        reader?.holdGrowthWait()
+        defer { reader?.releaseGrowthWait() }
+        return avformat_seek_file(ctx, streamIndex, minTimestamp, timestamp, maxTimestamp, 0)
     }
 
     /// The steps every byte-space reposition starts with: refuse a source that cannot rewind (audit
@@ -4514,7 +4544,7 @@ public final class Demuxer: @unchecked Sendable {
             clearLatchedReadStateLocked(ctx)  // AE#944: a read the deadline cut must not outlive it
             return completed ? .landed : .stalled
         }
-        let ret = avformat_seek_file(ctx, anchor, Int64.min, timestamp, Int64.max, 0)
+        let ret = seekFileWithoutGrowthWait(ctx, anchor, Int64.min, timestamp, Int64.max)
         finishByteSpaceRepositionLocked(ctx)
         // matroska may return success with a partial index after abort; deadline flag
         // is authoritative, not ret.
