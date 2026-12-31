@@ -39,6 +39,12 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// Shared source bytes: the session's store, for an extractor over the session's own
     /// URL. Keyframes the session already fetched are store hits. Nil for every other extractor.
     private let sourceByteStore: SourceByteStore?
+    /// For an extractor on a URL the host chose: asked at every request for the store of that URL.
+    private let sessionByteStores: SessionByteStoreLookup?
+    /// The looked-up store the open demuxer reads. A load, a background teardown or an origin found to
+    /// take one request changes the answer, and `ensureOpen` then opens again.
+    private var openedSessionStore: SourceByteStore?
+    private var sessionStore: SourceByteStore? { sessionByteStores?.store(for: url, headers: httpHeaders) }
     /// Keeps the HDR tone-map graph between stills. A context makes its own and frees the graph in
     /// `close()`; one handed in at init is shared with other contexts and outlives this one.
     private let toneMapper: HDRToneMapper
@@ -60,6 +66,8 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// sources (NTSC/PAL DVD, anamorphic Blu-ray) store non-square pixels; without
     /// this the thumbnail draws square-pixel and looks stretched. Defaults 1:1.
     private var streamSAR = AVRational(num: 1, den: 1)
+    /// See `X264BuildTag`. Read from the head at open.
+    private var x264Build: Int?
     private(set) var isOpen = false
     /// Where the last frame-accurate decode left the decoder (AetherPlayer#21). A slow swipe asks for
     /// one frame after another; re-seeking to the keyframe for each step re-decoded the whole GOP every
@@ -175,9 +183,11 @@ final class FrameDecodeContext: @unchecked Sendable {
 
     init(url: URL, httpHeaders: [String: String], selectTitleID: Int? = nil,
          allowsHardwareDecode: Bool = false, requestHeaderStore: RequestHeaderStore? = nil,
-         decryption: ClearKeyDecryption? = nil, sourceByteStore: SourceByteStore? = nil) {
+         decryption: ClearKeyDecryption? = nil, sourceByteStore: SourceByteStore? = nil,
+         sessionByteStores: SessionByteStoreLookup? = nil) {
         self.url = url
         self.sourceByteStore = sourceByteStore
+        self.sessionByteStores = sessionByteStores
         self.openedHTTPHeaders = httpHeaders
         self.requestHeaderStore = requestHeaderStore
         self.reader = nil
@@ -198,6 +208,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         self.openedHTTPHeaders = [:]
         self.requestHeaderStore = nil
         self.sourceByteStore = nil
+        self.sessionByteStores = nil
         self.reader = reader
         self.formatHint = formatHint
         self.selectTitleID = selectTitleID
@@ -255,7 +266,10 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// context fully closed (no partial state to leak). After a permanent failure
     /// (`isPermanentOpenFailure`) it throws that error again without touching the source.
     func ensureOpen(control: ProbeControl? = nil) throws {
-        guard !isOpen else { return }
+        if isOpen {
+            guard sessionByteStores != nil, openedSessionStore !== sessionStore else { return }
+            close()
+        }
         if let permanentOpenFailure { throw permanentOpenFailure }
         do {
             try openInternal(control: control)
@@ -290,6 +304,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         demuxer = nil
         boundedReader?.close()
         boundedReader = nil
+        openedSessionStore = nil
         videoStreamIndex = -1
         isHDR = false
         isDolbyVisionNoBaseLayer = false
@@ -333,9 +348,10 @@ final class FrameDecodeContext: @unchecked Sendable {
             try demuxer.open(reader: reader, formatHint: formatHint, profile: profile,
                              selectTitleID: selectTitleID)
         } else {
+            openedSessionStore = sessionStore
             try demuxer.open(url: url, extraHeaders: httpHeaders,
                              profile: profile.withRequestHeaders(requestHeaderStore)
-                                .withSourceByteStore(sourceByteStore),
+                                .withSourceByteStore(sourceByteStore ?? openedSessionStore),
                              selectTitleID: selectTitleID)
         }
         self.demuxer = demuxer
@@ -372,6 +388,8 @@ final class FrameDecodeContext: @unchecked Sendable {
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
             throw Self.sourceFailure(.unsupportedCodec, probe: demuxer.probeReport)
         }
+        // A still is decoded from the keyframe before it, so the first picture is not seen otherwise.
+        x264Build = demuxer.x264BuildOfFirstPicture(streamIndex: videoIdx)
         var openedWithHardware = false
         if Self.stillUsesHardware(allows: allowsHardwareDecode, disabled: hardwareDecodeDisabled,
                                   dvNoBaseLayer: isDolbyVisionNoBaseLayer) {
@@ -407,11 +425,14 @@ final class FrameDecodeContext: @unchecked Sendable {
         useHardware: Bool
     ) throws -> UnsafeMutablePointer<AVCodecContext> {
         let hardwareDevice = useHardware ? hardwareDeviceContext : nil
+        // Belt-and-suspenders with the software get_format callback.
+        var options: [String: String] = useHardware ? [:] : ["hwaccel": "none"]
+        options[X264BuildTag.decoderOptionName] = X264BuildTag.decoderOption(
+            codecID: codecpar.pointee.codec_id, build: x264Build)
         do {
             return try FFmpegDecoderContext.open(
                 codec: codec, codecpar: codecpar, maxPixels: FFmpegDecoderContext.maxVideoPixels,
-                // Belt-and-suspenders with the software get_format callback.
-                options: useHardware ? [:] : ["hwaccel": "none"]
+                options: options
             ) { ctx in
                 if let hardwareDevice {
                     ctx.pointee.hw_device_ctx = av_buffer_ref(hardwareDevice)

@@ -132,6 +132,20 @@ final class DeinterlaceFilter {
     /// telecine (after `fieldmatch` there is nothing left for it to weave).
     static let decombFilterName = "bwdecomb_videotoolbox"
 
+    /// AE#1413: bwdif takes the inside of a letter for a still picture when a ticker moves by one letter
+    /// stem per field, and tears it. With this option (FFmpegBuild 4.4.0) a sample is still only if its
+    /// neighbours in the row are too. yadif_videotoolbox has no such option and would refuse the graph.
+    ///
+    /// Only above `stillMaximumSDHeight`, where the gain is. In 194 SD clips and windows of real or
+    /// compressed video none gained more than about 0.1 dB, and still text lost up to 1.45 dB.
+    static func stillOptions(for filterName: String, height: Int32) -> String {
+        guard height > stillMaximumSDHeight else { return "" }
+        return filterName == hardwareFilterNames[0] || filterName == decombFilterName ? ":strict_still=1" : ""
+    }
+
+    /// The lines of a 576i picture, the largest SD size.
+    static let stillMaximumSDHeight: Int32 = 576
+
     static let decombFilterLinked: Bool = avfilter_get_by_name(decombFilterName) != nil
 
     /// bwdecomb's kernels sum with `simd_sum`, a SIMD-group reduction that Metal has only on the Apple7
@@ -459,8 +473,9 @@ final class DeinterlaceFilter {
             let swFmt = is10Bit(frame.pointee.format) ? "p010le" : "nv12"
             // #853: never field rate under inverse telecine, see the class doc.
             let mode = config.fieldRate == .field && !inverseTelecine ? "send_field" : "send_frame"
-            let deintOpts = "mode=\(mode):parity=auto:deint=interlaced"
             let hardwareFilter = hardwareFilter ?? ""
+            let deintOpts = "mode=\(mode):parity=auto:deint=interlaced" + Self.stillOptions(
+                for: hardwareFilter, height: frame.pointee.height)
             let gpuCadence = inverseTelecine && inverseTelecineOnGPU
             if gpuCadence {
                 chain = "format=\(swFmt),hwupload,fieldmatch_videotoolbox=\(Self.inverseTelecineFieldMatchOptions),"

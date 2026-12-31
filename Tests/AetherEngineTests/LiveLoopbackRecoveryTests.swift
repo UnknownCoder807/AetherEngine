@@ -43,7 +43,7 @@ struct LiveLoopbackRecoveryTests {
 
     @Test("AE#1304: a pause and a new session discard a pending recovery")
     func cancelRecovery() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         engine.adoptSessionLiveness(from: LoadOptions(isLive: true))
         engine.pendingLiveCatchUp = (1, engine.currentSeekGeneration, 4, .stall)
         engine.liveCatchUpAfterOutageSwap = (1, engine.currentSeekGeneration, 4)
@@ -263,7 +263,7 @@ struct LiveLoopbackRecoveryTests {
         let stage1Refresh = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 6.5)
         let stage2 = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28)
         let feed = StagedFeed(bytes: bytes, initialLimit: stage1)
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false
@@ -431,7 +431,7 @@ struct LiveLoopbackRecoveryTests {
         // Quiet once its connect backlog landed, so the first serve takes it as bursting.
         let feed = StagedFeed(bytes: bytes,
                               initialLimit: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         defer { feed.close(); engine.stop() }
         var options = LoadOptions(isLive: true)
         options.suppressDisplayCriteria = true
@@ -449,7 +449,7 @@ struct LiveLoopbackRecoveryTests {
         let bytes = try LiveLoopbackFLVFixture.data()
         let feed = StagedFeed(bytes: bytes,
                               initialLimit: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 11))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false
@@ -469,7 +469,15 @@ struct LiveLoopbackRecoveryTests {
         // One segment only: the source is cutting again, and nothing past the held place clears
         // HOLD-BACK, so the swap carries the place it held. The field shape (12:00:20.325).
         feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 12.5))
-        try await waitFor { host.itemGeneration != item }
+        // The engine asks every 3 s whether the source cuts again, and an answer that a busy machine reads late
+        // finds it silent once more. So another segment follows whenever the swap has not come, a whole 2 s GOP
+        // each time, since less cuts nothing. Two at most: more would clear HOLD-BACK, and the swap would go live.
+        var fed = 12.5
+        while try await !waitFor(upTo: .seconds(8), { host.itemGeneration != item }) {
+            guard fed < 16.5 else { continue }
+            fed += 2
+            feed.release(upTo: LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: fed))
+        }
         // The mark turns into the pending catch-up once the fresh item plays.
         #expect(engine.liveCatchUpAfterOutageSwap != nil || engine.pendingLiveCatchUp?.cause == .outage)
         // The backlog lands after the swap, and the source runs on.
@@ -493,7 +501,7 @@ struct LiveLoopbackRecoveryTests {
         let stage1Refresh = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 6.5)
         let stage2 = LiveLoopbackFLVFixture.byteOffset(in: bytes, atSeconds: 28)
         let origin = try #require(StagedHTTPFLVOrigin(bytes: bytes, initialLimit: stage1))
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         // The fixture goes quiet after its backlog on purpose; these legs pin the catch-up against a
         // 3 x TARGETDURATION holdback, not the deeper one a join serves a source it takes as bursting.
         engine.liveBurstJoinsForTesting = false
@@ -510,7 +518,7 @@ struct LiveLoopbackRecoveryTests {
             engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
                 || (engine.isBuffering && host.renderedTime > 5)
         }
-        let viaOutage = engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
+        let outageSeen = engine.liveOutageResumeWatcher != nil || host.itemGeneration != item
         let held = host.renderedTime
         let seekGenBefore = engine.currentSeekGeneration
         let duration = try #require(engine.liveTargetDurationSeconds)
@@ -520,10 +528,13 @@ struct LiveLoopbackRecoveryTests {
         // On the stall leg the landing waits until the catch-up is decided, as in catchUpDecided.
         try await waitFor {
             host.timeControlStatus == .playing && !host.seekInFlight && host.renderedTime > held + duration
-                && (viaOutage || engine.pendingLiveCatchUp == nil
+                && (outageSeen || host.itemGeneration != item || engine.pendingLiveCatchUp == nil
                     && (engine.currentSeekGeneration != seekGenBefore
                         || host.renderedTime - held > duration * LiveReloadPolicy.stallCatchUpHardLimitTargetDurations))
         }
+        // The outage close runs on the engine's clock, so the swap can still come after the stall was seen:
+        // on a loaded runner the backlog reached the window too late (AE#1325). The path is known here.
+        let viaOutage = outageSeen || host.itemGeneration != item
         let landed = host.avPlayer.currentTime().seconds
         let landedAt = ContinuousClock.now
         let edgeAtLanding = try #require(engine.nativeVideoSession?.residentCeilingOutputSeconds())
@@ -539,7 +550,7 @@ struct LiveLoopbackRecoveryTests {
         let jumps = engine.currentSeekGeneration - seekGenBefore
         let pendingAfter = engine.pendingLiveCatchUp != nil || engine.liveCatchUpAfterOutageSwap != nil
         let summary = Comment(rawValue:
-            "http viaOutage=\(viaOutage) held=\(String(format: "%.2f", held)) "
+            "http viaOutage=\(viaOutage) seenAtStall=\(outageSeen) held=\(String(format: "%.2f", held)) "
             + "edge=\(String(format: "%.2f", edgeAtLanding)) itemEdge=\(String(format: "%.2f", itemEdgeAtLanding)) "
             + "expected=\(String(format: "%.2f", expected)) landed=\(String(format: "%.2f", landed)) "
             + "settled=\(String(format: "%.2f", settled)) jumps=\(jumps) pendingAfter=\(pendingAfter)")

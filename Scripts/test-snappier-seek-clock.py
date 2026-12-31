@@ -28,6 +28,7 @@ enum EngineLog {
 final class ClockOutput {
     var currentTimeSeconds = 100.0
     var rate: Float = 1
+    var isCommandedToRun: Bool { rate != 0 }
     func pause() { rate = 0 }
     func setRate(_ value: Float) { rate = value }
 }
@@ -36,6 +37,14 @@ struct DirectLiveSource {
     var packets = PacketQueue()
 }
 final class SoftwareClockHarness {
+    var newestReadVideoPtsSec = Double.nan
+    var firstPicturePtsSec = Double.nan
+    var videoPtsAtLastAudioSec = Double.nan
+    var pendingStartLead: Double?
+    var holdResumeLead = AudioLookaheadPolicy.rebufferResumeLeadSeconds
+    var liveUnderrunStartLead: Double?
+    var heldStartLead: Double?
+    var lastUnderrunHoldEndSec = Double.nan
     var isLive = false
     var decoupleAudio = true
     var directLiveSource: DirectLiveSource?
@@ -82,7 +91,10 @@ let package = Package(name: "SnappierClock", platforms: [.macOS(.v15)], targets:
     (sources / 'RebufferProgress.swift').write_text(
         'import Foundation\n' + block('public struct RebufferProgress', progress) + '\n')
     (sources / 'SoftwareClockHarness.swift').write_text(harness)
-    shutil.copy(root / 'Tests/AetherEngineTests/AudioLookaheadTests.swift', tests)
+    # DirectLiveHoldClockTests requires the full host and an audio output.
+    policy_tests = (root / 'Tests/AetherEngineTests/AudioLookaheadTests.swift').read_text()
+    end = policy_tests.rindex('@Suite', 0, policy_tests.index('struct DirectLiveHoldClockTests'))
+    (tests / 'AudioLookaheadTests.swift').write_text(policy_tests[:end])
     shutil.copy(root / 'Scripts/tests/SnappierSeekClockTests.swift', tests)
     subprocess.run(['swift', 'test', '--package-path', str(temp), '--disable-sandbox'], check=True,
                    env=dict(os.environ, CLANG_MODULE_CACHE_PATH=str(temp / 'ModuleCache'),

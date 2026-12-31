@@ -146,7 +146,7 @@ struct ItemDeathRecoveryTransportTests {
 
     /// An engine holding a native host with one mounted item, the state the recovery reloads from.
     private func engineWithMountedItem() throws -> (AetherEngine, NativeAVPlayerHost) {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         let host = NativeAVPlayerHost()
         engine.nativeHost = host
         engine.currentAVPlayer = host.avPlayer
@@ -190,7 +190,7 @@ struct ItemDeathRecoveryTransportTests {
         let fn = try #require(text.range(of: "func fallBackToMediaPlaylist("))
         let end = try #require(text[fn.upperBound...].range(of: "\n    }\n"))
         let body = String(text[fn.lowerBound..<end.upperBound])
-        #expect(body.contains("if host.transportIntentIsPlaying { host.play() }"))
+        #expect(body.contains("if host.playsAfterSwap { host.play() }"))
         #expect(!body.contains("\n        host.play()\n"))
     }
 }

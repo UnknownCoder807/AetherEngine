@@ -75,6 +75,7 @@ struct Issue460SessionOptionCorrectionTests {
         proposed.sharedOutputRole = .secondary
         proposed.timelineOrigin = 31.25
         proposed.decryption = ClearKeyDecryption(defaultKey: Data(repeating: 7, count: 16))
+        proposed.convertsHDR10PlusToDolbyVision = true
         #expect(SessionOptionCorrection.refusedFields(from: base, to: proposed)
                 == SessionOptionCorrection.loadIdentityFields)
     }
@@ -168,13 +169,13 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("a session that was never loaded says why it cannot be rebuilt")
     func refusalIsReadableWithoutAttemptingTheReload() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         #expect(engine.sessionReloadRefusal == .noActiveSession)
     }
 
     @Test("no session throws instead of returning like the plain reload does")
     func noSessionThrows() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         await #expect(throws: AetherEngineError.self) {
             try await engine.reloadAtCurrentPosition { $0.autoplay = false }
         }
@@ -192,7 +193,7 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("an identity change is refused before the session is even consulted")
     func identityChangeIsRefusedFirst() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.isLive = true
         engine.setLoadedOptionsForTesting(seeded)
@@ -213,7 +214,7 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("a diagnostic identity correction refuses before teardown or tuning installation")
     func diagnosticIdentityRefusesBeforeTeardown() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
         engine.setLoadedOptionsForTesting(seeded)
@@ -242,7 +243,7 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("a refused correction does not install the options it refused")
     func refusedCorrectionDoesNotInstall() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.autoplay = true
         seeded.teletextPage = 150
@@ -260,7 +261,7 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("the closure is seeded with what the session runs on, not with a fresh struct")
     func closureSeesTheSessionsOptions() async throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.httpHeaders = ["Authorization": "Bearer stale"]
         seeded.matchContentEnabled = true
@@ -278,7 +279,7 @@ struct Issue460ReloadWithOptionsTests {
 
     @Test("the correction is installed so internal reopens replay it")
     func correctionInstallsIntoTheSession() throws {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.httpHeaders = ["Authorization": "Bearer stale"]
         seeded.sourceDiagnosticsContext = .init(playbackID: UUID(), attemptID: UUID())
@@ -354,7 +355,7 @@ struct Issue464SessionOwnedFieldTests {
 struct Issue464SessionOwnedCorrectionOutcomeTests {
 
     private func seededEngine(autoplay: Bool) throws -> AetherEngine {
-        let engine = try AetherEngine()
+        let engine = AetherEngine()
         var seeded = LoadOptions()
         seeded.autoplay = autoplay
         engine.setLoadedOptionsForTesting(seeded)
